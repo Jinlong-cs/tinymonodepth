@@ -328,6 +328,16 @@ def test_horizon_parity_rejects_compile_color_contract_drift(tmp_path: Path):
         _verify(paths, diagnostic=True)
 
 
+def test_horizon_parity_rejects_compiled_bin_hash_drift(tmp_path: Path):
+    paths = _write_contracts(tmp_path)
+    compile_manifest = json.loads(paths["compile"].read_text(encoding="utf-8"))
+    compile_manifest["outputs"]["bin"]["sha256"] = "0" * 64
+    paths["compile"].write_text(json.dumps(compile_manifest), encoding="utf-8")
+
+    with pytest.raises(ValueError, match="compiled BIN hash"):
+        _verify(paths, diagnostic=True)
+
+
 def test_horizon_parity_rejects_full_profile_manifest(tmp_path: Path):
     paths = _write_contracts(tmp_path)
     export = json.loads(paths["export"].read_text(encoding="utf-8"))

@@ -217,8 +217,16 @@ def _validate_compile_manifest(
         expected_identity["bin_filename"],
         "compiled BIN filename",
     )
+    compiled_bin_path = Path(str(compiled_bin.get("path"))).resolve()
+    if not compiled_bin_path.is_file():
+        raise FileNotFoundError(f"compiled BIN output is missing: {compiled_bin_path}")
     if not _valid_sha256(compiled_bin.get("sha256")):
         raise ValueError("compiled manifest BIN SHA-256 is invalid")
+    _expect(
+        compiled_bin.get("sha256"),
+        sha256_file(compiled_bin_path),
+        "compiled BIN hash",
+    )
     return manifest
 
 
