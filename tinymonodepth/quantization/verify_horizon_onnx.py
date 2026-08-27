@@ -168,7 +168,7 @@ def _validate_compile_manifest(
     )
     _expect(
         manifest.get("optimization"),
-        "set_Softmax_input_int8,set_Softmax_output_int8,set_all_nodes_int16",
+        "set_Softmax_input_int8;set_Softmax_output_int8;set_all_nodes_int16",
         "compile optimization directives",
     )
     prefix = (

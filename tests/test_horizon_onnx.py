@@ -215,7 +215,7 @@ def _write_contracts(tmp_path: Path) -> dict[str, Path]:
         "quantized": "int16",
         "quantization_policy": "all-int16-requested",
         "optimization": (
-            "set_Softmax_input_int8,set_Softmax_output_int8,set_all_nodes_int16"
+            "set_Softmax_input_int8;set_Softmax_output_int8;set_all_nodes_int16"
         ),
         "artifact_identity": {
             "prefix": prefix,

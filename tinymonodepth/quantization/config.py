@@ -9,9 +9,9 @@ def optimization_directives(quantized: str) -> str:
     if quantized not in {"int8", "int16"}:
         raise ValueError(f"unsupported quantization mode: {quantized}")
     return (
-        "set_Softmax_input_int8,set_Softmax_output_int8,set_all_nodes_int16"
+        "set_Softmax_input_int8;set_Softmax_output_int8;set_all_nodes_int16"
         if quantized == "int16"
-        else "set_Softmax_input_int8,set_Softmax_output_int8"
+        else "set_Softmax_input_int8;set_Softmax_output_int8"
     )
 
 

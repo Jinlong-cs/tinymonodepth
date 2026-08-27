@@ -95,7 +95,7 @@ input_space_and_range: bt601_video
 input_type_train: rgb
 input_layout_train: NCHW
 compile_mode: latency
-optimization: set_Softmax_input_int8,set_Softmax_output_int8,set_all_nodes_int16
+optimization: set_Softmax_input_int8;set_Softmax_output_int8;set_all_nodes_int16
 ```
 
 The default first candidate is **all-int16-requested**, not an all-int16 result.
