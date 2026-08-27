@@ -19,7 +19,7 @@ calibration tensors, and benchmark logs stay outside Git.
 - canonical full-resolution and optional low-resolution static ONNX profiles;
 - PyTorch-versus-ONNX numerical parity;
 - deterministic calibration preprocessing;
-- Horizon `bayes-e` checker, all-int16/INT8 PTQ, and `.bin` compilation;
+- Horizon `bayes-e` checker, all-int16-requested/INT8 PTQ, and `.bin` compilation;
 - machine-readable export and compile manifests.
 
 Dataset conversion and training are intentionally deferred while
@@ -55,6 +55,8 @@ uv run python download_weights.py \
 ```
 
 The command writes the checkpoint and `<checkpoint>.json` identity record.
+An explicit `--url` or an official asset without a built-in pin also requires
+`--sha256`; downloads are verified in a temporary file before installation.
 
 ## 2. Export the canonical X5 candidate
 
@@ -93,6 +95,9 @@ upsampling before the first comparison.
 
 Use ordinary RGB images for calibration; depth labels are not needed for PTQ.
 The default strict preprocessing requires native `640x352` images.
+The generated Horizon input contract is NV12 with
+`input_space_and_range=bt601_video`; the board-side producer must therefore
+emit BT.601 limited/video-range NV12 rather than full-range NV12.
 
 ```bash
 uv run python compile_x5.py \
@@ -107,10 +112,22 @@ uv run python compile_x5.py \
 Add `--prepare-only` to generate calibration tensors/config/manifests and print
 the Docker commands without launching the toolchain. The output directory must
 be new or empty, which protects accepted candidates from accidental overwrite.
+An externally executed printed command does not change a `prepared` manifest
+into a completed one; only a non-prepare invocation managed by `compile_x5.py`
+writes `status=compiled` and final artifact/log hashes.
 
 The final directory retains `config.yaml`, calibration provenance, checker and
 mapper logs, the quantized ONNX (when emitted), the compiled `.bin`, and a
 hash-bearing `compile_manifest.json`.
+
+## D-Robotics reference implementation
+
+D-Robotics also publishes an RDK X5 YOLO26-Depth sample in
+[`rdk_model_zoo`](https://github.com/D-Robotics/rdk_model_zoo/tree/7c1eb5393412df1f6d18a97f97c8c086e9ae4b94/samples/vision/yolo26_depth).
+At the audited commit it uses a square `768x768` input, returns low-resolution
+calibrated log depth, and reports `23.194 ms` model-only latency for YOLO26n.
+TinyMonoDepth keeps a separate `640x352` camera-native contract, so artifacts
+and performance numbers from the two pipelines are not interchangeable.
 
 ## Contract and acceptance
 

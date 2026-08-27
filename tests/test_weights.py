@@ -1,0 +1,50 @@
+import json
+import urllib.request
+from pathlib import Path
+
+import pytest
+
+from tinymonodepth.hashing import sha256_file
+from tinymonodepth.weights import download_checkpoint
+
+
+def test_explicit_mirror_requires_sha256(tmp_path: Path):
+    source = tmp_path / "source.pt"
+    source.write_bytes(b"x" * 100_001)
+    with pytest.raises(ValueError, match="requires --sha256"):
+        download_checkpoint("yolo26n-depth.pt", tmp_path / "out", url=source.as_uri())
+
+
+def test_explicit_mirror_is_verified_before_install(tmp_path: Path):
+    source = tmp_path / "source.pt"
+    source.write_bytes(b"verified" * 20_000)
+    expected_sha256 = sha256_file(source)
+    checkpoint, record = download_checkpoint(
+        "yolo26n-depth.pt",
+        tmp_path / "out",
+        url=source.as_uri(),
+        expected_sha256=expected_sha256,
+    )
+    assert sha256_file(checkpoint) == expected_sha256
+    assert json.loads(record.read_text(encoding="utf-8"))["expected_sha256"] == expected_sha256
+
+
+def test_failed_forced_download_preserves_existing_checkpoint(tmp_path: Path, monkeypatch):
+    output = tmp_path / "out"
+    output.mkdir()
+    checkpoint = output / "yolo26n-depth.pt"
+    checkpoint.write_bytes(b"existing" * 20_000)
+    existing_sha256 = sha256_file(checkpoint)
+    record = output / "yolo26n-depth.json"
+    record.write_text(json.dumps({"sha256": existing_sha256}), encoding="utf-8")
+    original_record = record.read_bytes()
+
+    def _write_bad_download(_url, destination):
+        Path(destination).write_bytes(b"untrusted" * 20_000)
+
+    monkeypatch.setattr(urllib.request, "urlretrieve", _write_bad_download)
+    with pytest.raises(ValueError, match="checkpoint hash mismatch"):
+        download_checkpoint("yolo26n-depth.pt", output, force=True)
+
+    assert sha256_file(checkpoint) == existing_sha256
+    assert record.read_bytes() == original_record

@@ -10,21 +10,27 @@ from pathlib import Path
 from ..contracts import (
     DEFAULT_DOCKER_IMAGE,
     DEFAULT_HEIGHT,
+    DEFAULT_INPUT_SPACE_AND_RANGE,
     DEFAULT_WIDTH,
     ImageShape,
     parse_imgsz,
 )
+from ..export_onnx import _onnx_contract
 from ..hashing import sha256_file
 from ..preprocess import image_paths, sample_paths
 from .calibration import write_calibration_tensors
-from .config import write_config
+from .config import optimization_directives, write_config
 
 
 def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(description="Prepare and run Horizon RDK X5 PTQ/compile for YOLO26-Depth.")
     parser.add_argument("--workspace", default=".", help="Host root mounted at /workspace.")
     parser.add_argument("--onnx", required=True, help="Static float ONNX path under --workspace.")
-    parser.add_argument("--export-manifest", help="Export manifest used to validate profile and shape.")
+    parser.add_argument(
+        "--export-manifest",
+        required=True,
+        help="Required export manifest used to validate ONNX identity and full/lowres tensor semantics.",
+    )
     parser.add_argument("--cal-images", help="Calibration image directory or one image path.")
     parser.add_argument("--cal-list", help="Text file containing one calibration image path per line.")
     parser.add_argument("--cal-sample-num", type=int, default=128)
@@ -32,7 +38,12 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument("--preprocess", choices=("identity", "resize", "letterbox"), default="identity")
     parser.add_argument("--imgsz", type=int, nargs="+", default=[DEFAULT_HEIGHT, DEFAULT_WIDTH])
     parser.add_argument("--output-dir", required=True)
-    parser.add_argument("--quantized", choices=("int16", "int8"), default="int16")
+    parser.add_argument(
+        "--quantized",
+        choices=("int16", "int8"),
+        default="int16",
+        help="PTQ request; int16 means all-int16-requested, not guaranteed all-int16 placement.",
+    )
     parser.add_argument("--docker-image", default=DEFAULT_DOCKER_IMAGE)
     parser.add_argument("--jobs", type=int, default=8)
     parser.add_argument("--optimize-level", default="O3")
@@ -81,14 +92,62 @@ def _select_images(args, workspace: Path) -> list[Path]:
     return sample_paths(paths, args.cal_sample_num, seed=args.cal_seed)
 
 
-def _validate_manifest(manifest_path: Path | None, onnx_path: Path, shape: ImageShape) -> dict | None:
-    if manifest_path is None:
-        return None
+def _validate_manifest(manifest_path: Path, onnx_path: Path, shape: ImageShape) -> dict:
     manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
-    if manifest["onnx"]["sha256"] != sha256_file(onnx_path):
-        raise ValueError("ONNX hash does not match export manifest")
-    if manifest["input"]["shape"] != shape.as_nchw():
-        raise ValueError("compile image size does not match export manifest")
+    if manifest.get("schema_version") != 1:
+        raise ValueError(f"unsupported export manifest schema: {manifest.get('schema_version')}")
+    profile = manifest.get("profile")
+    if profile not in {"full", "lowres"}:
+        raise ValueError(f"unsupported export profile: {profile}")
+
+    input_shape, output_shape, input_type, output_type = _onnx_contract(onnx_path)
+    expected_output_shape = (
+        [1, 1, shape.height, shape.width]
+        if profile == "full"
+        else [1, 1, shape.height // 4, shape.width // 4]
+    )
+    expected_output_name = "depth" if profile == "full" else "log_depth"
+    import onnx
+
+    graph = onnx.load(str(onnx_path), load_external_data=False).graph
+    checks = {
+        "ONNX hash": (manifest.get("onnx", {}).get("sha256"), sha256_file(onnx_path)),
+        "input name": (manifest.get("input", {}).get("name"), graph.input[0].name),
+        "input shape": (manifest.get("input", {}).get("shape"), input_shape),
+        "input layout": (manifest.get("input", {}).get("layout"), "NCHW"),
+        "input dtype": (manifest.get("input", {}).get("dtype"), input_type),
+        "input color": (manifest.get("input", {}).get("color"), "RGB"),
+        "input range": (manifest.get("input", {}).get("range"), "0..1"),
+        "runtime format": (manifest.get("input", {}).get("runtime_format"), "NV12"),
+        "runtime space/range": (
+            manifest.get("input", {}).get("runtime_space_and_range"),
+            DEFAULT_INPUT_SPACE_AND_RANGE,
+        ),
+        "output name": (manifest.get("output", {}).get("name"), expected_output_name),
+        "actual output name": (graph.output[0].name, expected_output_name),
+        "output shape": (manifest.get("output", {}).get("shape"), expected_output_shape),
+        "actual output shape": (output_shape, expected_output_shape),
+        "output layout": (manifest.get("output", {}).get("layout"), "NCHW"),
+        "output dtype": (manifest.get("output", {}).get("dtype"), output_type),
+    }
+    for label, (actual, expected) in checks.items():
+        if actual != expected:
+            raise ValueError(f"export manifest {label} mismatch: expected {expected!r}, got {actual!r}")
+
+    checkpoint_sha256 = manifest.get("source_checkpoint_sha256", "")
+    if len(checkpoint_sha256) != 64 or any(character not in "0123456789abcdef" for character in checkpoint_sha256):
+        raise ValueError("export manifest has no valid source checkpoint SHA-256")
+    calibration = manifest.get("calibration", {})
+    for key in ("cal_a", "cal_b"):
+        try:
+            float(calibration[key])
+        except (KeyError, TypeError, ValueError) as exc:
+            raise ValueError(f"export manifest has no valid calibration {key}") from exc
+    if profile == "lowres":
+        if calibration.get("log_clamp") != [-4.0, 5.0]:
+            raise ValueError("lowres export manifest must record log_clamp [-4.0, 5.0]")
+        if calibration.get("resize") != "bilinear align_corners=False":
+            raise ValueError("lowres export manifest must record bilinear align_corners=False")
     return manifest
 
 
@@ -108,7 +167,7 @@ def compile_x5(
     onnx: str | Path,
     output_dir: str | Path,
     shape: ImageShape,
-    export_manifest: str | Path | None = None,
+    export_manifest: str | Path,
     cal_images: str | Path | None = None,
     cal_list: str | Path | None = None,
     cal_sample_num: int = 128,
@@ -133,15 +192,13 @@ def compile_x5(
     _under(output_path, workspace, "output directory")
     if output_path.exists() and any(output_path.iterdir()):
         raise FileExistsError(f"output directory must be new or empty: {output_path}")
-    output_path.mkdir(parents=True, exist_ok=True)
-    manifest_path = Path(export_manifest).resolve() if export_manifest else None
-    if manifest_path:
-        _under(manifest_path, workspace, "export manifest")
-        if not manifest_path.is_file():
-            raise FileNotFoundError(manifest_path)
+    manifest_path = _under(Path(export_manifest), workspace, "export manifest")
+    if not manifest_path.is_file():
+        raise FileNotFoundError(manifest_path)
     export_data = _validate_manifest(manifest_path, onnx_path, shape)
     image_args = argparse.Namespace(cal_images=cal_images, cal_list=cal_list, cal_sample_num=cal_sample_num, cal_seed=cal_seed)
     selected = _select_images(image_args, workspace)
+    output_path.mkdir(parents=True, exist_ok=True)
     workspace_dir = output_path / ".compile_workspace"
     calibration_dir = workspace_dir / "calibration_data"
     compiler_output_dir = workspace_dir / "bpu_model_output"
@@ -204,11 +261,23 @@ def compile_x5(
         "status": "prepared" if prepare_only else "pending",
         "workspace": str(workspace),
         "onnx": {"path": str(onnx_path), "sha256": sha256_file(onnx_path)},
-        "export_manifest": str(manifest_path) if manifest_path else None,
-        "export_profile": export_data.get("profile") if export_data else None,
-        "input": {"shape": shape.as_nchw(), "runtime_format": "NV12", "march": "bayes-e"},
+        "export_manifest": str(manifest_path),
+        "export_manifest_sha256": sha256_file(manifest_path),
+        "export_profile": export_data["profile"],
+        "input": {
+            "shape": shape.as_nchw(),
+            "runtime_format": "NV12",
+            "input_space_and_range": DEFAULT_INPUT_SPACE_AND_RANGE,
+            "march": "bayes-e",
+        },
         "quantized": quantized,
+        "quantization_policy": "all-int16-requested" if quantized == "int16" else "default-int8-requested",
+        "optimization": optimization_directives(quantized),
         "docker_image": docker_image,
+        "execution": {
+            "mode": "prepare-only" if prepare_only else "managed-docker",
+            "status_authority": "compile_x5.py",
+        },
         "calibration": {
             "count": len(tensors),
             "seed": cal_seed,

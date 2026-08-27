@@ -24,7 +24,8 @@ shape: [1, 3, 352, 640]
 layout: NCHW
 float dtype: float32
 float color/range: RGB, [0, 1]
-Horizon runtime: NV12
+Horizon runtime: NV12, BT.601 limited/video range
+Horizon input_space_and_range: bt601_video
 geometry: identity for native 640x352 frames; otherwise explicit stretch resize
 ```
 
@@ -90,15 +91,31 @@ The generated mapper configuration uses:
 ```text
 march: bayes-e
 input_type_rt: nv12
+input_space_and_range: bt601_video
 input_type_train: rgb
 input_layout_train: NCHW
 compile_mode: latency
-optimization: set_all_nodes_int16 (default accuracy-first candidate)
+optimization: set_Softmax_input_int8,set_Softmax_output_int8,set_all_nodes_int16
 ```
 
-The default first candidate is all-int16 because depth is a continuous output.
+The default first candidate is **all-int16-requested**, not an all-int16 result.
+The explicit Softmax int8 overrides and compiler fallbacks can produce mixed
+int8/int16/CPU placement; the generated model and profiler are authoritative.
 INT8 is a separate controlled candidate and must pass matched quantized-ONNX
 and board-side error checks before promotion.
+
+### Upstream RDK comparison boundary
+
+The D-Robotics `rdk_model_zoo` YOLO26-Depth sample audited at
+`7c1eb5393412df1f6d18a97f97c8c086e9ae4b94` is a useful implementation
+cross-check, but it is a different deployment profile: square `768x768`
+letterbox input, low-resolution calibrated log-depth output, and model-only
+performance reporting. It also declares `input_space_and_range: regular`,
+whereas this runtime creates BT.601 limited-range NV12 with OpenCV. Do not feed
+the same NV12 bytes to both contracts or compare their latency as matched runs.
+The upstream sample likewise labels the official checkpoint output as relative
+depth and does not publish board accuracy, which reinforces the metric-scale
+gate below.
 
 ## Metric and license boundaries
 

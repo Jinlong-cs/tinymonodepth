@@ -31,37 +31,47 @@ def build_parser() -> argparse.ArgumentParser:
     return parser
 
 
-def _torch_output(
+def _load_torch_model(
     pt_path: Path,
-    batch: np.ndarray,
+    shape: ImageShape,
     profile: str,
     patch_rdk: bool,
     fuse: bool,
-) -> np.ndarray:
-    import torch
+):
     from ultralytics import YOLO
 
     loaded = YOLO(str(pt_path))
     model = copy.deepcopy(loaded.model).float().eval()
     if fuse:
-        model = model.fuse(verbose=False, imgsz=list(batch.shape[2:]))
+        model = model.fuse(verbose=False, imgsz=shape.as_hw())
     if patch_rdk:
         from .rdk_patch import patch_model_for_rdk
 
         patch_model_for_rdk(model)
     configure_depth_export(model, profile)
+    return model
+
+
+def _torch_output(model, batch: np.ndarray) -> np.ndarray:
+    import torch
+
     with torch.no_grad():
         output = model(torch.from_numpy(batch)).detach().cpu().numpy()
     return output
 
 
-def _onnx_output(onnx_path: Path, batch: np.ndarray) -> np.ndarray:
+def _load_onnx_session(onnx_path: Path):
     import onnxruntime as ort
 
     session = ort.InferenceSession(str(onnx_path), providers=["CPUExecutionProvider"])
     inputs = session.get_inputs()
     if len(inputs) != 1:
         raise ValueError(f"expected one ONNX input, got {len(inputs)}")
+    return session
+
+
+def _onnx_output(session, batch: np.ndarray) -> np.ndarray:
+    inputs = session.get_inputs()
     return np.asarray(session.run(None, {inputs[0].name: batch})[0])
 
 
@@ -91,14 +101,12 @@ def verify(
     paths = None
     if image_root:
         paths = sample_paths(image_paths(image_root), sample_num, seed=seed)
-    batch = deterministic_batch(paths, shape, seed=seed)
-    official_result = _torch_output(pt_path, batch, "full", patch_rdk=False, fuse=False)
-    exported_torch_result = _torch_output(pt_path, batch, profile, patch_rdk=patch_rdk, fuse=True)
-    onnx_result = _onnx_output(onnx_path, batch)
-    if exported_torch_result.shape != onnx_result.shape:
-        raise ValueError(
-            f"shape mismatch: exported={exported_torch_result.shape}, ONNX={onnx_result.shape}"
-        )
+    batches = [deterministic_batch([path], shape, seed=seed) for path in paths] if paths else [
+        deterministic_batch(None, shape, seed=seed)
+    ]
+    official_model = _load_torch_model(pt_path, shape, "full", patch_rdk=False, fuse=False)
+    exported_model = _load_torch_model(pt_path, shape, profile, patch_rdk=patch_rdk, fuse=True)
+    onnx_session = _load_onnx_session(onnx_path)
 
     def comparison(reference: np.ndarray, actual: np.ndarray) -> dict:
         difference = np.abs(reference - actual)
@@ -110,32 +118,77 @@ def verify(
             "allclose": bool(np.allclose(reference, actual, atol=atol, rtol=rtol)),
         }
 
-    if profile == "full":
-        decoded_onnx = onnx_result
-    else:
-        if manifest is None:
-            raise ValueError("lowres parity requires --manifest to decode log depth")
-        decoded_onnx = decode_depth(onnx_result, manifest)
-    if official_result.shape != decoded_onnx.shape:
-        raise ValueError(f"official shape {official_result.shape} != decoded ONNX shape {decoded_onnx.shape}")
-    official_comparison = comparison(official_result, decoded_onnx)
-    export_comparison = comparison(exported_torch_result, onnx_result)
+    official_results = []
+    exported_results = []
+    onnx_results = []
+    decoded_results = []
+    sample_reports = []
+    for index, batch in enumerate(batches):
+        official_result = _torch_output(official_model, batch)
+        exported_torch_result = _torch_output(exported_model, batch)
+        onnx_result = _onnx_output(onnx_session, batch)
+        if exported_torch_result.shape != onnx_result.shape:
+            raise ValueError(
+                f"shape mismatch for sample {index}: exported={exported_torch_result.shape}, "
+                f"ONNX={onnx_result.shape}"
+            )
+        if profile == "full":
+            decoded_onnx = onnx_result
+        else:
+            if manifest is None:
+                raise ValueError("lowres parity requires --manifest to decode log depth")
+            decoded_onnx = decode_depth(onnx_result, manifest)
+        if official_result.shape != decoded_onnx.shape:
+            raise ValueError(
+                f"official shape {official_result.shape} != decoded ONNX shape {decoded_onnx.shape} "
+                f"for sample {index}"
+            )
+        sample_official_comparison = comparison(official_result, decoded_onnx)
+        sample_export_comparison = comparison(exported_torch_result, onnx_result)
+        sample_finite = bool(np.isfinite(onnx_result).all())
+        sample_reports.append(
+            {
+                "index": index,
+                "path": str(paths[index]) if paths else None,
+                "input_shape": list(batch.shape),
+                "onnx_shape": list(onnx_result.shape),
+                "decoded_depth_shape": list(decoded_onnx.shape),
+                "official_unpatched_full_vs_decoded_onnx": sample_official_comparison,
+                "export_patched_fused_vs_onnx": sample_export_comparison,
+                "finite": sample_finite,
+                "allclose": bool(
+                    sample_finite
+                    and sample_official_comparison["allclose"]
+                    and sample_export_comparison["allclose"]
+                ),
+            }
+        )
+        official_results.append(official_result)
+        exported_results.append(exported_torch_result)
+        onnx_results.append(onnx_result)
+        decoded_results.append(decoded_onnx)
+
+    official_comparison = comparison(np.concatenate(official_results), np.concatenate(decoded_results))
+    export_comparison = comparison(np.concatenate(exported_results), np.concatenate(onnx_results))
+    finite = all(sample["finite"] for sample in sample_reports)
     report = {
         "schema_version": 1,
         "created_at": datetime.now(timezone.utc).isoformat(),
         "profile": profile,
-        "input_shape": list(batch.shape),
+        "input_shape": list(batches[0].shape),
+        "sample_count": len(batches),
         "sample_paths": [str(path) for path in paths] if paths else [],
         "checkpoint": {"path": str(pt_path), "sha256": sha256_file(pt_path)},
         "onnx": {"path": str(onnx_path), "sha256": sha256_file(onnx_path)},
-        "onnx_shape": list(onnx_result.shape),
-        "decoded_depth_shape": list(decoded_onnx.shape),
+        "onnx_shape": list(onnx_results[0].shape),
+        "decoded_depth_shape": list(decoded_results[0].shape),
         "official_unpatched_full_vs_decoded_onnx": official_comparison,
         "export_patched_fused_vs_onnx": export_comparison,
-        "allclose": bool(official_comparison["allclose"] and export_comparison["allclose"]),
+        "samples": sample_reports,
+        "allclose": bool(finite and official_comparison["allclose"] and export_comparison["allclose"]),
         "atol": atol,
         "rtol": rtol,
-        "finite": bool(np.isfinite(onnx_result).all()),
+        "finite": finite,
         "rdk_attention_patch": patch_rdk,
         "manifest": str(Path(manifest_path).resolve()) if manifest_path else None,
     }

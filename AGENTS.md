@@ -14,7 +14,11 @@ These instructions apply to the whole repository.
 
 - Deployment input is one `640x352` image (`NCHW 1x3x352x640`).
 - Float training/export input is RGB `float32` scaled by `1/255`.
-- Horizon runtime input is NV12 (`bayes-e`).
+- Horizon runtime input is NV12 (`bayes-e`) with
+  `input_space_and_range=bt601_video`. Producers must use the same BT.601
+  limited/video-range conversion; full-range NV12 is a different contract.
+- `--quantized int16` is an all-int16-requested mapper policy, not proof of an
+  all-int16 graph. Record the compiler's actual int8/int16/CPU placement.
 - The canonical TinyNav profile emits full-resolution depth with shape
   `NCHW 1x1x352x640`. Runtime code must still query tensor properties rather
   than hard-code this shape.

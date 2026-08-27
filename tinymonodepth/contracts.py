@@ -7,6 +7,7 @@ DEFAULT_WIDTH = 640
 DEFAULT_OPSET = 11
 DEFAULT_DOCKER_IMAGE = "registry.d-robotics.cc/deliver/hub.hobot.cc/aitools/ai_toolchain_ubuntu_20_x5_cpu:v1.2.8"
 DEFAULT_SCALE_VALUE = 1.0 / 255.0
+DEFAULT_INPUT_SPACE_AND_RANGE = "bt601_video"
 LOG_DEPTH_MIN = -4.0
 LOG_DEPTH_MAX = 5.0
 
