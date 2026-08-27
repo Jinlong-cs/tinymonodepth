@@ -5,7 +5,9 @@ import pytest
 
 from tinymonodepth.evaluation import (
     MAX_DEPTH_M,
+    DepthPair,
     MetricAccumulator,
+    _default_predictor,
     _depth_from_result,
     _safe_prediction,
     evaluate_checkpoints,
@@ -64,7 +66,6 @@ def test_raw_metrics_penalize_nonfinite_prediction_at_eight_metres():
 
 
 def test_raw_metrics_do_not_clip_finite_positive_predictions():
-    target = np.array([1.0, 1.0], dtype=np.float32)
     prediction = np.array([0.1, 12.0], dtype=np.float32)
     safe, covered = _safe_prediction(prediction)
 
@@ -102,6 +103,60 @@ def test_real_ultralytics_results_depth_api_is_used_without_gpu(tmp_path: Path):
     actual = _depth_from_result(result, pair)
 
     np.testing.assert_array_equal(actual, expected.numpy())
+
+
+def test_default_predictor_chunks_path_lists_to_honor_batch(monkeypatch, tmp_path: Path):
+    import ultralytics
+
+    pairs = []
+    for index in range(5):
+        image = (tmp_path / f"frame-{index}.jpg").resolve()
+        image.write_bytes(b"placeholder")
+        pairs.append(DepthPair(image=image, depth=tmp_path / f"frame-{index}.npy", scene="scene-a"))
+
+    calls = []
+
+    class FakeData:
+        def __init__(self, value):
+            self.value = value
+
+        def detach(self):
+            return self
+
+        def float(self):
+            return self
+
+        def cpu(self):
+            return self
+
+        def numpy(self):
+            return np.full((2, 3), self.value, dtype=np.float32)
+
+    class FakeModel:
+        task = "depth"
+
+        def __init__(self, checkpoint):
+            self.checkpoint = checkpoint
+
+        def predict(self, *, source, **kwargs):
+            calls.append({"source": source, **kwargs})
+            return iter(
+                type(
+                    "Result",
+                    (),
+                    {"path": path, "depth": type("Depth", (), {"data": FakeData(index)})()},
+                )()
+                for index, path in enumerate(source)
+            )
+
+    monkeypatch.setattr(ultralytics, "YOLO", FakeModel)
+
+    predictions = list(_default_predictor(tmp_path / "epoch0.pt", pairs, (352, 640), "cpu", 2))
+
+    assert [len(call["source"]) for call in calls] == [2, 2, 1]
+    assert [path for call in calls for path in call["source"]] == [str(pair.image) for pair in pairs]
+    assert all(call["batch"] == 2 and call["stream"] is True for call in calls)
+    assert len(predictions) == len(pairs)
 
 
 def test_epoch_ranking_copies_hash_verified_pixel_pooled_raw_best(tmp_path: Path):

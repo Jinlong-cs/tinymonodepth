@@ -5,10 +5,11 @@ import glob
 import json
 import math
 import shutil
+from collections.abc import Callable, Iterable, Iterator, Sequence
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
 from pathlib import Path
-from typing import Any, Callable, Iterable, Iterator, Sequence
+from typing import Any
 
 import numpy as np
 import yaml
@@ -153,7 +154,7 @@ def load_depth_pairs(data_yaml: str | Path, split: str = "test") -> tuple[list[D
         raise FileNotFoundError(yaml_path)
     data = yaml.safe_load(yaml_path.read_text(encoding="utf-8"))
     if not isinstance(data, dict):
-        raise ValueError(f"dataset YAML root must be a mapping: {yaml_path}")
+        raise TypeError(f"dataset YAML root must be a mapping: {yaml_path}")
     if data.get("camera_scope") != "front-only":
         raise ValueError("dataset YAML must declare camera_scope: front-only")
     if not data.get(split):
@@ -221,17 +222,22 @@ def _default_predictor(
     model = YOLO(str(checkpoint))
     if model.task != "depth":
         raise ValueError(f"checkpoint task must be depth, got {model.task!r}: {checkpoint}")
-    results = model.predict(
-        source=[str(pair.image) for pair in pairs],
-        imgsz=list(imgsz),
-        device=device,
-        batch=batch,
-        stream=True,
-        verbose=False,
-        save=False,
-    )
-    for pair, result in zip(pairs, results, strict=True):
-        yield _depth_from_result(result, pair)
+    # Ultralytics treats ``list[str]`` as an in-memory image source and emits the
+    # entire list as one batch, bypassing its ``batch`` argument. Chunk the list
+    # explicitly so a long validation split cannot become one GPU batch.
+    for start in range(0, len(pairs), batch):
+        chunk = pairs[start : start + batch]
+        results = model.predict(
+            source=[str(pair.image) for pair in chunk],
+            imgsz=list(imgsz),
+            device=device,
+            batch=batch,
+            stream=True,
+            verbose=False,
+            save=False,
+        )
+        for pair, result in zip(chunk, results, strict=True):
+            yield _depth_from_result(result, pair)
 
 
 def evaluate_checkpoint(
