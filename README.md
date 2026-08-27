@@ -16,14 +16,17 @@ calibration tensors, and benchmark logs stay outside Git.
 ## What is included
 
 - official checkpoint download with a SHA-256 sidecar;
+- frozen front-only metric-scale fine-tuning with a hash-bearing run manifest;
+- raw, unaligned checkpoint evaluation and epoch ranking at deployment geometry;
 - canonical full-resolution and optional low-resolution static ONNX profiles;
 - PyTorch-versus-ONNX numerical parity;
 - deterministic calibration preprocessing;
 - Horizon `bayes-e` checker, all-int16-requested/INT8 PTQ, and `.bin` compilation;
 - machine-readable export and compile manifests.
 
-Dataset conversion and training are intentionally deferred while
-`DiscoverStereo-V2` is still growing.
+DiscoverMonoDepth conversion remains outside this repository. Training fails
+closed unless its YAML declares `camera_scope: front-only`; generated datasets,
+checkpoints, and evaluation reports remain external artifacts.
 
 ## Environment
 
@@ -58,7 +61,51 @@ The command writes the checkpoint and `<checkpoint>.json` identity record.
 An explicit `--url` or an official asset without a built-in pin also requires
 `--sha256`; downloads are verified in a temporary file before installation.
 
-## 2. Export the canonical X5 candidate
+## 2. Fine-tune and select the raw-scale checkpoint
+
+The main lane intentionally uses `dlam=0.0` so mean log-scale error is trained,
+rather than the upstream scale-invariant `dlam=1.0` default. It freezes 100
+epochs at `imgsz=768`, rectangular batches, `AdamW` at `1e-4`, seed 42, one
+checkpoint per epoch, and zero geometric augmentation. Because the upstream
+training loss supervises depth before its eval-only calibration buffers, the
+wrapper records and resets the official checkpoint's inherited `cal_a/cal_b`
+to identity before training. This prevents every raw epoch checkpoint from
+silently applying the old pretraining scale. The output directory must not
+exist. Batch size, workers, and device remain explicit machine choices.
+
+```bash
+uv run python train_depth.py \
+  --model artifacts/weights/yolo26n-depth.pt \
+  --data /absolute/path/to/DiscoverMonoDepth/dataset-front.yaml \
+  --output-dir /absolute/fresh/path/runs/front_metric_r01 \
+  --device 0 --optimizer AdamW --lr0 1e-4 \
+  --batch 16 --workers 8 --dlam 0.0
+```
+
+Ultralytics `best.pt` is selected using per-image median-aligned delta1 before
+automatic scale calibration, so it is not called the raw-scale best. Rank the
+saved epoch checkpoints without per-image alignment, using the X5 deployment
+input geometry, and copy the hash-verified raw-EPE winner instead:
+
+```bash
+uv run python evaluate_depth.py \
+  /absolute/fresh/path/runs/front_metric_r01/weights \
+  --data /absolute/path/to/DiscoverMonoDepth/dataset-front.yaml \
+  --split val --imgsz 352 640 --device 0 --batch 8 \
+  --output-dir /absolute/fresh/path/eval/front_metric_r01
+
+uv run python inspect_checkpoint.py \
+  /absolute/fresh/path/eval/front_metric_r01/raw_epe_best.pt
+```
+
+The evaluator uses Ultralytics `Results.depth.data`, applies no median or scale
+fit, and reports pixel-pooled and per-image EPE/RMSE/AbsRel/delta/bias/scale/
+coverage plus 0.2–2, 2–5, 5–8 m buckets and per-scene summaries. Non-finite or
+non-positive predictions are scored as 8 m rather than dropped. A pseudo-depth
+test set measures teacher agreement; a physical metric claim still requires an
+untouched measured test set.
+
+## 3. Export the canonical X5 candidate
 
 ```bash
 uv run python export_onnx.py \
@@ -74,7 +121,7 @@ The optional `--profile lowres` emits `[1,1,88,160]` clamped log depth and
 requires the manifest-defined host postprocess. It is not preferred until a
 matched X5 result proves a useful benefit.
 
-## 3. Verify float ONNX parity
+## 4. Verify float ONNX parity
 
 ```bash
 uv run python verify_onnx.py \
@@ -91,7 +138,7 @@ the decoded ONNX result, and the patched/fused export model versus the raw ONNX
 tensor. For `lowres`, decoding uses the manifest calibration and bilinear
 upsampling before the first comparison.
 
-## 4. Prepare or run Horizon compilation
+## 5. Prepare or run Horizon compilation
 
 Use ordinary RGB images for calibration; depth labels are not needed for PTQ.
 The default strict preprocessing requires native `640x352` images.
