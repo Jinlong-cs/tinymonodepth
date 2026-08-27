@@ -1,5 +1,4 @@
 import json
-import urllib.request
 from pathlib import Path
 
 import pytest
@@ -29,7 +28,7 @@ def test_explicit_mirror_is_verified_before_install(tmp_path: Path):
     assert json.loads(record.read_text(encoding="utf-8"))["expected_sha256"] == expected_sha256
 
 
-def test_failed_forced_download_preserves_existing_checkpoint(tmp_path: Path, monkeypatch):
+def test_existing_mismatched_checkpoint_is_preserved(tmp_path: Path):
     output = tmp_path / "out"
     output.mkdir()
     checkpoint = output / "yolo26n-depth.pt"
@@ -39,12 +38,33 @@ def test_failed_forced_download_preserves_existing_checkpoint(tmp_path: Path, mo
     record.write_text(json.dumps({"sha256": existing_sha256}), encoding="utf-8")
     original_record = record.read_bytes()
 
-    def _write_bad_download(_url, destination):
-        Path(destination).write_bytes(b"untrusted" * 20_000)
-
-    monkeypatch.setattr(urllib.request, "urlretrieve", _write_bad_download)
-    with pytest.raises(ValueError, match="checkpoint hash mismatch"):
-        download_checkpoint("yolo26n-depth.pt", output, force=True)
+    with pytest.raises(ValueError, match="official checkpoint hash mismatch"):
+        download_checkpoint("yolo26n-depth.pt", output)
 
     assert sha256_file(checkpoint) == existing_sha256
     assert record.read_bytes() == original_record
+
+
+def test_identity_publish_failure_rolls_back_new_checkpoint(tmp_path: Path, monkeypatch):
+    source = tmp_path / "source.pt"
+    source.write_bytes(b"verified" * 20_000)
+    output = tmp_path / "out"
+    record = output / "yolo26n-depth.json"
+    original_replace = Path.replace
+
+    def fail_record_replace(self, target):
+        if Path(target) == record:
+            raise OSError("injected identity publish failure")
+        return original_replace(self, target)
+
+    monkeypatch.setattr(Path, "replace", fail_record_replace)
+    with pytest.raises(OSError, match="identity publish failure"):
+        download_checkpoint(
+            "yolo26n-depth.pt",
+            output,
+            url=source.as_uri(),
+            expected_sha256=sha256_file(source),
+        )
+
+    assert not (output / "yolo26n-depth.pt").exists()
+    assert not record.exists()

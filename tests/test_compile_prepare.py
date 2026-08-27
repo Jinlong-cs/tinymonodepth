@@ -2,25 +2,33 @@ from pathlib import Path
 
 import cv2
 import numpy as np
+import pytest
 
 from tinymonodepth.contracts import ImageShape
 from tinymonodepth.hashing import sha256_file
-from tinymonodepth.quantization.compile_x5 import compile_x5
+from tinymonodepth.quantization.compile_x5 import _validate_manifest, compile_x5
 
 
-def _write_export_contract(tmp_path: Path) -> tuple[Path, Path]:
+def _write_export_contract(
+    tmp_path: Path,
+    *,
+    input_name: str = "images",
+    input_shape: tuple[int, int, int, int] = (1, 3, 32, 64),
+    tensor_type: int | None = None,
+) -> tuple[Path, Path]:
     import json
 
     import onnx
     from onnx import TensorProto, helper
 
+    tensor_type = TensorProto.FLOAT if tensor_type is None else tensor_type
     onnx_path = tmp_path / "model.onnx"
-    node = helper.make_node("ReduceMean", ["images"], ["depth"], axes=[1], keepdims=1)
+    node = helper.make_node("ReduceMean", [input_name], ["depth"], axes=[1], keepdims=1)
     graph = helper.make_graph(
         [node],
         "depth",
-        [helper.make_tensor_value_info("images", TensorProto.FLOAT, [1, 3, 32, 64])],
-        [helper.make_tensor_value_info("depth", TensorProto.FLOAT, [1, 1, 32, 64])],
+        [helper.make_tensor_value_info(input_name, tensor_type, list(input_shape))],
+        [helper.make_tensor_value_info("depth", tensor_type, [input_shape[0], 1, input_shape[2], input_shape[3]])],
     )
     model = helper.make_model(graph, opset_imports=[helper.make_opsetid("", 11)])
     model.ir_version = 6
@@ -31,16 +39,21 @@ def _write_export_contract(tmp_path: Path) -> tuple[Path, Path]:
         "profile": "full",
         "source_checkpoint_sha256": "0" * 64,
         "input": {
-            "name": "images",
-            "shape": [1, 3, 32, 64],
+            "name": input_name,
+            "shape": list(input_shape),
             "layout": "NCHW",
-            "dtype": "FLOAT",
+            "dtype": TensorProto.DataType.Name(tensor_type),
             "color": "RGB",
             "range": "0..1",
             "runtime_format": "NV12",
             "runtime_space_and_range": "bt601_video",
         },
-        "output": {"name": "depth", "shape": [1, 1, 32, 64], "layout": "NCHW", "dtype": "FLOAT"},
+        "output": {
+            "name": "depth",
+            "shape": [input_shape[0], 1, input_shape[2], input_shape[3]],
+            "layout": "NCHW",
+            "dtype": TensorProto.DataType.Name(tensor_type),
+        },
         "calibration": {"cal_a": 1.0, "cal_b": 0.0},
         "onnx": {"sha256": sha256_file(onnx_path)},
     }
@@ -74,3 +87,36 @@ def test_prepare_only_writes_reproducible_contract(tmp_path: Path):
     assert (output / "config.yaml").is_file()
     assert (output / "calibration_manifest.json").is_file()
     assert (output / "compile_manifest.json").is_file()
+
+
+@pytest.mark.parametrize(
+    ("kwargs", "match"),
+    [
+        ({"input_name": "camera_tensor"}, "manifest input name"),
+        ({"input_shape": (1, 4, 32, 64)}, "manifest input shape"),
+    ],
+)
+def test_manifest_rejects_consistently_wrong_input_contract(tmp_path: Path, kwargs, match):
+    onnx_path, manifest_path = _write_export_contract(tmp_path, **kwargs)
+    with pytest.raises(ValueError, match=match):
+        _validate_manifest(manifest_path, onnx_path, ImageShape(32, 64))
+
+
+def test_manifest_rejects_consistently_wrong_input_dtype(tmp_path: Path):
+    from onnx import TensorProto
+
+    onnx_path, manifest_path = _write_export_contract(tmp_path, tensor_type=TensorProto.DOUBLE)
+    with pytest.raises(ValueError, match="manifest input dtype"):
+        _validate_manifest(manifest_path, onnx_path, ImageShape(32, 64))
+
+
+@pytest.mark.parametrize("value", ["nan", "inf", "-inf"])
+def test_manifest_rejects_nonfinite_calibration(tmp_path: Path, value: str):
+    import json
+
+    onnx_path, manifest_path = _write_export_contract(tmp_path)
+    manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
+    manifest["calibration"]["cal_a"] = value
+    manifest_path.write_text(json.dumps(manifest), encoding="utf-8")
+    with pytest.raises(ValueError, match="calibration cal_a must be finite"):
+        _validate_manifest(manifest_path, onnx_path, ImageShape(32, 64))

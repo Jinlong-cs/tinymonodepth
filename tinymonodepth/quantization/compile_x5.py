@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import argparse
 import json
+import math
 import shlex
 import subprocess
 from datetime import datetime, timezone
@@ -112,10 +113,13 @@ def _validate_manifest(manifest_path: Path, onnx_path: Path, shape: ImageShape) 
     graph = onnx.load(str(onnx_path), load_external_data=False).graph
     checks = {
         "ONNX hash": (manifest.get("onnx", {}).get("sha256"), sha256_file(onnx_path)),
-        "input name": (manifest.get("input", {}).get("name"), graph.input[0].name),
-        "input shape": (manifest.get("input", {}).get("shape"), input_shape),
+        "manifest input name": (manifest.get("input", {}).get("name"), "images"),
+        "actual input name": (graph.input[0].name, "images"),
+        "manifest input shape": (manifest.get("input", {}).get("shape"), shape.as_nchw()),
+        "actual input shape": (input_shape, shape.as_nchw()),
         "input layout": (manifest.get("input", {}).get("layout"), "NCHW"),
-        "input dtype": (manifest.get("input", {}).get("dtype"), input_type),
+        "manifest input dtype": (manifest.get("input", {}).get("dtype"), "FLOAT"),
+        "actual input dtype": (input_type, "FLOAT"),
         "input color": (manifest.get("input", {}).get("color"), "RGB"),
         "input range": (manifest.get("input", {}).get("range"), "0..1"),
         "runtime format": (manifest.get("input", {}).get("runtime_format"), "NV12"),
@@ -128,7 +132,8 @@ def _validate_manifest(manifest_path: Path, onnx_path: Path, shape: ImageShape) 
         "output shape": (manifest.get("output", {}).get("shape"), expected_output_shape),
         "actual output shape": (output_shape, expected_output_shape),
         "output layout": (manifest.get("output", {}).get("layout"), "NCHW"),
-        "output dtype": (manifest.get("output", {}).get("dtype"), output_type),
+        "manifest output dtype": (manifest.get("output", {}).get("dtype"), "FLOAT"),
+        "actual output dtype": (output_type, "FLOAT"),
     }
     for label, (actual, expected) in checks.items():
         if actual != expected:
@@ -138,11 +143,17 @@ def _validate_manifest(manifest_path: Path, onnx_path: Path, shape: ImageShape) 
     if len(checkpoint_sha256) != 64 or any(character not in "0123456789abcdef" for character in checkpoint_sha256):
         raise ValueError("export manifest has no valid source checkpoint SHA-256")
     calibration = manifest.get("calibration", {})
+    calibration_values = {}
     for key in ("cal_a", "cal_b"):
         try:
-            float(calibration[key])
+            value = float(calibration[key])
         except (KeyError, TypeError, ValueError) as exc:
             raise ValueError(f"export manifest has no valid calibration {key}") from exc
+        if not math.isfinite(value):
+            raise ValueError(f"export manifest calibration {key} must be finite")
+        calibration_values[key] = value
+    if calibration_values["cal_a"] <= 0.0:
+        raise ValueError("export manifest calibration cal_a must be positive")
     if profile == "lowres":
         if calibration.get("log_clamp") != [-4.0, 5.0]:
             raise ValueError("lowres export manifest must record log_clamp [-4.0, 5.0]")

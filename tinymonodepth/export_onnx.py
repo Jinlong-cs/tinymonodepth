@@ -57,9 +57,6 @@ def build_parser() -> argparse.ArgumentParser:
         action="store_true",
         help="Allow dimensions other than 352x640.",
     )
-    parser.add_argument(
-        "--force", action="store_true", help="Replace existing ONNX and manifest files."
-    )
     return parser
 
 
@@ -178,7 +175,6 @@ def export_checkpoint(
     device: str = "cpu",
     patch_rdk: bool = True,
     allow_nonstandard_size: bool = False,
-    force: bool = False,
 ) -> tuple[Path, Path]:
     pt_path = Path(pt_path).resolve()
     if not pt_path.is_file():
@@ -206,9 +202,10 @@ def export_checkpoint(
         raise ValueError("ONNX and export manifest paths must be different")
     output_path.parent.mkdir(parents=True, exist_ok=True)
     manifest_path.parent.mkdir(parents=True, exist_ok=True)
-    if (output_path.exists() or manifest_path.exists()) and not force:
+    if output_path.exists() or manifest_path.exists():
         raise FileExistsError(
-            f"refusing to overwrite existing export: {output_path} or {manifest_path}"
+            "export artifacts must use fresh paths; refusing to overwrite "
+            f"{output_path} or {manifest_path}"
         )
 
     with tempfile.NamedTemporaryFile(
@@ -305,8 +302,17 @@ def export_checkpoint(
                 json.dumps(manifest_data, indent=2, sort_keys=True) + "\n"
             )
             temporary_manifest_path = Path(temporary_manifest.name)
-        temporary_output_path.replace(output_path)
-        temporary_manifest_path.replace(manifest_path)
+        output_published = False
+        try:
+            temporary_output_path.replace(output_path)
+            output_published = True
+            temporary_manifest_path.replace(manifest_path)
+        except Exception:
+            # Fresh destination paths let us roll back a handled filesystem
+            # failure without risking a previously accepted export.
+            if output_published and not manifest_path.exists():
+                output_path.unlink(missing_ok=True)
+            raise
     finally:
         temporary_output_path.unlink(missing_ok=True)
         if temporary_manifest_path is not None:
@@ -327,7 +333,6 @@ def main(argv: list[str] | None = None) -> None:
         device=args.device,
         patch_rdk=not args.no_rdk_patch,
         allow_nonstandard_size=args.allow_nonstandard_size,
-        force=args.force,
     )
     print(f"ONNX: {output_path}")
     print(f"Manifest: {manifest_path}")

@@ -1,19 +1,35 @@
 from pathlib import Path
 
 import pytest
-from google.protobuf.message import DecodeError
 
 from tinymonodepth.contracts import ImageShape
 from tinymonodepth.export_onnx import export_checkpoint
 
 
-def test_failed_forced_export_preserves_existing_artifacts(tmp_path: Path, monkeypatch):
+def test_existing_export_pair_is_never_overwritten(tmp_path):
     checkpoint = tmp_path / "model.pt"
     checkpoint.write_bytes(b"checkpoint")
     output = tmp_path / "model.onnx"
     output.write_bytes(b"accepted onnx")
     manifest = tmp_path / "model.export.json"
     manifest.write_bytes(b"accepted manifest")
+
+    with pytest.raises(FileExistsError, match="fresh paths"):
+        export_checkpoint(
+            pt_path=checkpoint,
+            output=output,
+            manifest=manifest,
+        )
+
+    assert output.read_bytes() == b"accepted onnx"
+    assert manifest.read_bytes() == b"accepted manifest"
+
+
+def test_sidecar_publish_failure_rolls_back_new_onnx(tmp_path, monkeypatch):
+    checkpoint = tmp_path / "model.pt"
+    checkpoint.write_bytes(b"checkpoint")
+    output = tmp_path / "model.onnx"
+    manifest = tmp_path / "model.export.json"
 
     monkeypatch.setattr("tinymonodepth.export_onnx._load_model", lambda *_args, **_kwargs: object())
     monkeypatch.setattr(
@@ -22,9 +38,22 @@ def test_failed_forced_export_preserves_existing_artifacts(tmp_path: Path, monke
     )
     monkeypatch.setattr(
         "tinymonodepth.export_onnx._export",
-        lambda _model, path, *_args, **_kwargs: Path(path).write_bytes(b"invalid onnx"),
+        lambda _model, path, *_args, **_kwargs: Path(path).write_bytes(b"candidate onnx"),
     )
-    with pytest.raises(DecodeError):
+    monkeypatch.setattr(
+        "tinymonodepth.export_onnx._onnx_contract",
+        lambda *_args, **_kwargs: ([1, 3, 32, 32], [1, 1, 32, 32], "FLOAT", "FLOAT"),
+    )
+    monkeypatch.setattr("tinymonodepth.export_onnx._onnx_graph_summary", lambda *_args, **_kwargs: {})
+    original_replace = Path.replace
+
+    def fail_manifest_replace(self, target):
+        if Path(target) == manifest:
+            raise OSError("injected sidecar publish failure")
+        return original_replace(self, target)
+
+    monkeypatch.setattr(Path, "replace", fail_manifest_replace)
+    with pytest.raises(OSError, match="sidecar publish failure"):
         export_checkpoint(
             pt_path=checkpoint,
             profile="full",
@@ -33,8 +62,7 @@ def test_failed_forced_export_preserves_existing_artifacts(tmp_path: Path, monke
             manifest=manifest,
             patch_rdk=False,
             allow_nonstandard_size=True,
-            force=True,
         )
 
-    assert output.read_bytes() == b"accepted onnx"
-    assert manifest.read_bytes() == b"accepted manifest"
+    assert not output.exists()
+    assert not manifest.exists()

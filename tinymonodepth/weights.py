@@ -26,7 +26,6 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument("--release", default=DEFAULT_RELEASE, help="Ultralytics assets release tag.")
     parser.add_argument("--url", help="Optional explicit checkpoint URL for an audited mirror.")
     parser.add_argument("--sha256", dest="expected_sha256", help="Required SHA-256 for an explicit URL or unpinned asset.")
-    parser.add_argument("--force", action="store_true", help="Replace an existing checkpoint after validation.")
     return parser
 
 
@@ -66,7 +65,6 @@ def download_checkpoint(
     release: str = DEFAULT_RELEASE,
     url: str | None = None,
     expected_sha256: str | None = None,
-    force: bool = False,
 ) -> tuple[Path, Path]:
     model = _validate_model_name(model)
     expected_sha256 = _resolve_expected_sha256(release, model, url, expected_sha256)
@@ -74,7 +72,7 @@ def download_checkpoint(
     output_root.mkdir(parents=True, exist_ok=True)
     checkpoint = output_root / model
     record = checkpoint.with_suffix(".json")
-    if checkpoint.exists() and not force:
+    if checkpoint.exists():
         if not record.exists():
             raise FileExistsError(f"checkpoint exists without identity record: {checkpoint}")
         stored = json.loads(record.read_text(encoding="utf-8"))
@@ -121,8 +119,15 @@ def download_checkpoint(
         ) as temporary_record:
             temporary_record.write(json.dumps(identity, indent=2, sort_keys=True) + "\n")
             temporary_record_path = Path(temporary_record.name)
-        temporary_path.replace(checkpoint)
-        temporary_record_path.replace(record)
+        checkpoint_published = False
+        try:
+            temporary_path.replace(checkpoint)
+            checkpoint_published = True
+            temporary_record_path.replace(record)
+        except Exception:
+            if checkpoint_published and not record.exists():
+                checkpoint.unlink(missing_ok=True)
+            raise
     finally:
         temporary_path.unlink(missing_ok=True)
         if temporary_record_path is not None:
@@ -138,7 +143,6 @@ def main(argv: list[str] | None = None) -> None:
         release=args.release,
         url=args.url,
         expected_sha256=args.expected_sha256,
-        force=args.force,
     )
     print(f"Checkpoint: {checkpoint}")
     print(f"Identity: {record}")
