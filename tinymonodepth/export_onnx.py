@@ -302,16 +302,16 @@ def export_checkpoint(
                 json.dumps(manifest_data, indent=2, sort_keys=True) + "\n"
             )
             temporary_manifest_path = Path(temporary_manifest.name)
-        output_published = False
         try:
             temporary_output_path.replace(output_path)
-            output_published = True
             temporary_manifest_path.replace(manifest_path)
         except Exception:
             # Fresh destination paths let us roll back a handled filesystem
-            # failure without risking a previously accepted export.
-            if output_published and not manifest_path.exists():
-                output_path.unlink(missing_ok=True)
+            # failure without risking a previously accepted export. Remove
+            # both targets because replace may have moved a file before the
+            # injected/reporting failure became visible to this process.
+            manifest_path.unlink(missing_ok=True)
+            output_path.unlink(missing_ok=True)
             raise
     finally:
         temporary_output_path.unlink(missing_ok=True)

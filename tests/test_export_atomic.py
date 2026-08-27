@@ -47,12 +47,13 @@ def test_sidecar_publish_failure_rolls_back_new_onnx(tmp_path, monkeypatch):
     monkeypatch.setattr("tinymonodepth.export_onnx._onnx_graph_summary", lambda *_args, **_kwargs: {})
     original_replace = Path.replace
 
-    def fail_manifest_replace(self, target):
+    def replace_manifest_then_fail(self, target):
+        result = original_replace(self, target)
         if Path(target) == manifest:
             raise OSError("injected sidecar publish failure")
-        return original_replace(self, target)
+        return result
 
-    monkeypatch.setattr(Path, "replace", fail_manifest_replace)
+    monkeypatch.setattr(Path, "replace", replace_manifest_then_fail)
     with pytest.raises(OSError, match="sidecar publish failure"):
         export_checkpoint(
             pt_path=checkpoint,

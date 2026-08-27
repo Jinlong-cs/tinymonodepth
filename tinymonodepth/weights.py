@@ -72,7 +72,9 @@ def download_checkpoint(
     output_root.mkdir(parents=True, exist_ok=True)
     checkpoint = output_root / model
     record = checkpoint.with_suffix(".json")
-    if checkpoint.exists():
+    if checkpoint.exists() or record.exists():
+        if not checkpoint.exists():
+            raise FileExistsError(f"identity record exists without checkpoint: {record}")
         if not record.exists():
             raise FileExistsError(f"checkpoint exists without identity record: {checkpoint}")
         stored = json.loads(record.read_text(encoding="utf-8"))
@@ -119,14 +121,15 @@ def download_checkpoint(
         ) as temporary_record:
             temporary_record.write(json.dumps(identity, indent=2, sort_keys=True) + "\n")
             temporary_record_path = Path(temporary_record.name)
-        checkpoint_published = False
         try:
             temporary_path.replace(checkpoint)
-            checkpoint_published = True
             temporary_record_path.replace(record)
         except Exception:
-            if checkpoint_published and not record.exists():
-                checkpoint.unlink(missing_ok=True)
+            # Both destinations were required to be fresh before publishing.
+            # Remove both because replace may have moved a file before the
+            # injected/reporting failure became visible to this process.
+            record.unlink(missing_ok=True)
+            checkpoint.unlink(missing_ok=True)
             raise
     finally:
         temporary_path.unlink(missing_ok=True)

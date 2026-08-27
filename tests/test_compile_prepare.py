@@ -110,13 +110,21 @@ def test_manifest_rejects_consistently_wrong_input_dtype(tmp_path: Path):
         _validate_manifest(manifest_path, onnx_path, ImageShape(32, 64))
 
 
-@pytest.mark.parametrize("value", ["nan", "inf", "-inf"])
-def test_manifest_rejects_nonfinite_calibration(tmp_path: Path, value: str):
+@pytest.mark.parametrize("key", ["cal_a", "cal_b"])
+@pytest.mark.parametrize(
+    "value",
+    [
+        pytest.param(float("nan"), id="nan"),
+        pytest.param(float("inf"), id="inf"),
+        pytest.param(float("-inf"), id="-inf"),
+    ],
+)
+def test_manifest_rejects_nonfinite_calibration(tmp_path: Path, key: str, value: float):
     import json
 
     onnx_path, manifest_path = _write_export_contract(tmp_path)
     manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
-    manifest["calibration"]["cal_a"] = value
+    manifest["calibration"][key] = value
     manifest_path.write_text(json.dumps(manifest), encoding="utf-8")
-    with pytest.raises(ValueError, match="calibration cal_a must be finite"):
+    with pytest.raises(ValueError, match=rf"calibration {key} must be finite"):
         _validate_manifest(manifest_path, onnx_path, ImageShape(32, 64))

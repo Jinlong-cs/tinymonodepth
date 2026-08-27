@@ -45,6 +45,19 @@ def test_existing_mismatched_checkpoint_is_preserved(tmp_path: Path):
     assert record.read_bytes() == original_record
 
 
+def test_existing_identity_without_checkpoint_is_preserved(tmp_path: Path):
+    output = tmp_path / "out"
+    output.mkdir()
+    record = output / "yolo26n-depth.json"
+    record.write_bytes(b"accepted identity")
+
+    with pytest.raises(FileExistsError, match="identity record exists without checkpoint"):
+        download_checkpoint("yolo26n-depth.pt", output)
+
+    assert record.read_bytes() == b"accepted identity"
+    assert not (output / "yolo26n-depth.pt").exists()
+
+
 def test_identity_publish_failure_rolls_back_new_checkpoint(tmp_path: Path, monkeypatch):
     source = tmp_path / "source.pt"
     source.write_bytes(b"verified" * 20_000)
@@ -52,12 +65,13 @@ def test_identity_publish_failure_rolls_back_new_checkpoint(tmp_path: Path, monk
     record = output / "yolo26n-depth.json"
     original_replace = Path.replace
 
-    def fail_record_replace(self, target):
+    def replace_record_then_fail(self, target):
+        result = original_replace(self, target)
         if Path(target) == record:
             raise OSError("injected identity publish failure")
-        return original_replace(self, target)
+        return result
 
-    monkeypatch.setattr(Path, "replace", fail_record_replace)
+    monkeypatch.setattr(Path, "replace", replace_record_then_fail)
     with pytest.raises(OSError, match="identity publish failure"):
         download_checkpoint(
             "yolo26n-depth.pt",
