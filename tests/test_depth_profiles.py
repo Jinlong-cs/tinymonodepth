@@ -23,7 +23,28 @@ def test_lowres_profile_reconstructs_full_profile():
         "profile": "lowres",
         "input": {"shape": [1, 3, 64, 128]},
         "output": {"shape": [1, 1, 16, 32]},
-        "calibration": calibration,
+        "calibration": {**calibration, "log_clamp": [-4.0, 5.0]},
     }
     reconstructed = decode_depth(lowres_output, manifest)
     np.testing.assert_allclose(reconstructed, full_output, rtol=1e-5, atol=1e-5)
+
+
+def test_lowres_profile_clamps_log_depth_before_calibration():
+    raw = np.array([[[[-4.5, 5.5]]]], dtype=np.float32)
+    manifest = {
+        "profile": "lowres",
+        "input": {"shape": [1, 3, 1, 2]},
+        "output": {"shape": [1, 1, 1, 2]},
+        "calibration": {
+            "cal_a": 2.0,
+            "cal_b": -0.1,
+            "log_clamp": [-4.0, 5.0],
+        },
+    }
+
+    decoded = decode_depth(raw, manifest)
+
+    expected = np.exp(
+        2.0 * np.array([[[[-4.0, 5.0]]]], dtype=np.float32) - 0.1
+    )
+    np.testing.assert_allclose(decoded, expected, rtol=1e-6, atol=0.0)

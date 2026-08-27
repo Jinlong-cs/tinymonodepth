@@ -34,6 +34,8 @@ EXPECTED_SHAPE = ImageShape(DEFAULT_HEIGHT, DEFAULT_WIDTH)
 EXPECTED_RAW_SHAPE = [1, 1, DEFAULT_HEIGHT // 4, DEFAULT_WIDTH // 4]
 EXPECTED_DECODED_SHAPE = [1, 1, DEFAULT_HEIGHT, DEFAULT_WIDTH]
 PREPROCESS_PIPELINE = "BGR -> I420 -> NV12 -> YUV444 -> subtract 128 -> NHWC int8"
+FLOAT_RAW_RANGE_TOLERANCE = 1e-5
+QUANTIZED_RAW_RANGE_TOLERANCE = 2e-4
 
 
 def build_parser() -> argparse.ArgumentParser:
@@ -495,8 +497,41 @@ def _run_horizon(
     return np.asarray(outputs[0])
 
 
+def _raw_range_diagnostics(
+    output: np.ndarray,
+    manifest: dict[str, Any],
+    tolerance: float,
+) -> dict[str, Any]:
+    array = np.asarray(output, dtype=np.float64)
+    lower, upper = (
+        float(value) for value in manifest["calibration"]["log_clamp"]
+    )
+    below = lower - array[array < lower]
+    above = array[array > upper] - upper
+    max_below = float(below.max()) if below.size else 0.0
+    max_above = float(above.max()) if above.size else 0.0
+    return {
+        "minimum": float(array.min()),
+        "maximum": float(array.max()),
+        "manifest_log_clamp": [lower, upper],
+        "allowed_overshoot": float(tolerance),
+        "overshoot": {
+            "below_lower_count": int(below.size),
+            "above_upper_count": int(above.size),
+            "total_count": int(below.size + above.size),
+            "max_below_lower": max_below,
+            "max_above_upper": max_above,
+            "max": max(max_below, max_above),
+        },
+    }
+
+
 def _validate_raw_output(
-    output: np.ndarray, manifest: dict[str, Any], label: str
+    output: np.ndarray,
+    manifest: dict[str, Any],
+    label: str,
+    *,
+    tolerance: float,
 ) -> np.ndarray:
     array = np.asarray(output)
     _expect(list(array.shape), EXPECTED_RAW_SHAPE, f"{label} shape")
@@ -504,12 +539,15 @@ def _validate_raw_output(
         raise ValueError(f"{label} dtype must be float32, got {array.dtype}")
     if not np.isfinite(array).all():
         raise ValueError(f"{label} contains non-finite values")
-    lower, upper = manifest["calibration"]["log_clamp"]
-    epsilon = 1e-5
-    if float(array.min()) < lower - epsilon or float(array.max()) > upper + epsilon:
+    if not math.isfinite(tolerance) or tolerance < 0.0:
+        raise ValueError(f"{label} range tolerance must be finite and non-negative")
+    diagnostics = _raw_range_diagnostics(array, manifest, tolerance)
+    if diagnostics["overshoot"]["max"] > tolerance:
         raise ValueError(
-            f"{label} violates manifest log clamp [{lower}, {upper}]: "
-            f"[{float(array.min())}, {float(array.max())}]"
+            f"{label} violates manifest log clamp "
+            f"{diagnostics['manifest_log_clamp']}: "
+            f"[{diagnostics['minimum']}, {diagnostics['maximum']}], "
+            f"allowed overshoot {tolerance}"
         )
     return array
 
@@ -622,11 +660,13 @@ def verify_horizon_onnx(
             _run_float(float_session, float_input),
             export_manifest,
             f"sample {index} float log_depth",
+            tolerance=FLOAT_RAW_RANGE_TOLERANCE,
         )
         quantized_raw = _validate_raw_output(
             _run_horizon(horizon_runtime, horizon_input, quantized_contract),
             export_manifest,
             f"sample {index} quantized log_depth",
+            tolerance=QUANTIZED_RAW_RANGE_TOLERANCE,
         )
         float_depth = decode_depth(float_raw, export_manifest)
         quantized_depth = decode_depth(quantized_raw, export_manifest)
@@ -648,6 +688,11 @@ def verify_horizon_onnx(
                     ),
                 },
                 "raw_log_depth": raw_comparison,
+                "quantized_raw_range": _raw_range_diagnostics(
+                    quantized_raw,
+                    export_manifest,
+                    QUANTIZED_RAW_RANGE_TOLERANCE,
+                ),
                 "decoded_metric_depth": depth_comparison,
             }
         )
@@ -656,9 +701,9 @@ def verify_horizon_onnx(
         float_depth_results.append(float_depth)
         quantized_depth_results.append(quantized_depth)
 
-    raw_aggregate = _comparison(
-        np.concatenate(float_raw_results), np.concatenate(quantized_raw_results)
-    )
+    float_raw_aggregate = np.concatenate(float_raw_results)
+    quantized_raw_aggregate = np.concatenate(quantized_raw_results)
+    raw_aggregate = _comparison(float_raw_aggregate, quantized_raw_aggregate)
     depth_aggregate = _comparison(
         np.concatenate(float_depth_results),
         np.concatenate(quantized_depth_results),
@@ -749,6 +794,11 @@ def verify_horizon_onnx(
         "thresholds": thresholds,
         "aggregate": {
             "raw_log_depth": raw_aggregate,
+            "quantized_raw_range": _raw_range_diagnostics(
+                quantized_raw_aggregate,
+                export_manifest,
+                QUANTIZED_RAW_RANGE_TOLERANCE,
+            ),
             "decoded_metric_depth": depth_aggregate,
         },
         "samples": sample_reports,

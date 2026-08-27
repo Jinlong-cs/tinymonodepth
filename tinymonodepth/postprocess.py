@@ -23,7 +23,12 @@ def decode_depth(output: np.ndarray, manifest: dict) -> np.ndarray:
         depth = array
     elif profile == "lowres":
         calibration = manifest["calibration"]
-        depth = np.exp(float(calibration["cal_a"]) * array + float(calibration["cal_b"]))
+        lower, upper = (float(value) for value in calibration["log_clamp"])
+        log_depth = np.clip(array, lower, upper)
+        depth = np.exp(
+            float(calibration["cal_a"]) * log_depth
+            + float(calibration["cal_b"])
+        )
         target_height, target_width = manifest["input"]["shape"][2:]
         import cv2
 

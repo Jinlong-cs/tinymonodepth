@@ -18,6 +18,7 @@ from tinymonodepth.quantization.verify_horizon_onnx import (
     EXPECTED_RAW_SHAPE,
     EXPECTED_SHAPE,
     PREPROCESS_PIPELINE,
+    QUANTIZED_RAW_RANGE_TOLERANCE,
     _quantized_onnx_contract,
     bgr_to_nv12_bt601_video,
     nv12_to_yuv444_centered_int8,
@@ -33,6 +34,9 @@ class _NodeArgument:
 
 
 class _FloatSession:
+    def __init__(self, output: float | np.ndarray = 0.0) -> None:
+        self.output = output
+
     def get_inputs(self):
         return [_NodeArgument("images", EXPECTED_SHAPE.as_nchw())]
 
@@ -43,14 +47,19 @@ class _FloatSession:
         assert output_names == ["log_depth"]
         assert input_info["images"].shape == tuple(EXPECTED_SHAPE.as_nchw())
         assert input_info["images"].dtype == np.float32
-        return [np.zeros(EXPECTED_RAW_SHAPE, dtype=np.float32)]
+        if np.isscalar(self.output):
+            return [
+                np.full(EXPECTED_RAW_SHAPE, self.output, dtype=np.float32)
+            ]
+        return [np.asarray(self.output, dtype=np.float32).copy()]
 
 
 class _FakeHorizonRuntime:
-    def __init__(self) -> None:
+    def __init__(self, output: float | np.ndarray = 0.1) -> None:
         self.input_names = ["images", "log_depth_HzCalibration_y_scale"]
         self.input_shapes = [[1, 352, 640, 3], [1]]
         self.output_names = ["log_depth"]
+        self.output = output
 
     def run_direct(self, output_names, input_info):
         assert output_names == ["log_depth"]
@@ -64,7 +73,11 @@ class _FakeHorizonRuntime:
         assert scale.shape == (1,)
         assert scale.dtype == np.float32
         assert np.count_nonzero(scale) == 0
-        return [np.full(EXPECTED_RAW_SHAPE, 0.1, dtype=np.float32)]
+        if np.isscalar(self.output):
+            return [
+                np.full(EXPECTED_RAW_SHAPE, self.output, dtype=np.float32)
+            ]
+        return [np.asarray(self.output, dtype=np.float32).copy()]
 
 
 def _write_float_onnx(path: Path) -> None:
@@ -239,15 +252,23 @@ def _write_contracts(tmp_path: Path) -> dict[str, Path]:
     }
 
 
-def _verify(paths: dict[str, Path], **kwargs):
+def _verify(
+    paths: dict[str, Path],
+    *,
+    float_session: _FloatSession | None = None,
+    horizon_runtime: _FakeHorizonRuntime | None = None,
+    **kwargs,
+):
+    float_session = float_session or _FloatSession()
+    horizon_runtime = horizon_runtime or _FakeHorizonRuntime()
     return verify_horizon_onnx(
         float_onnx=paths["float"],
         quantized_onnx=paths["quantized"],
         export_manifest_path=paths["export"],
         compile_manifest_path=paths["compile"],
         image_root=paths["images"],
-        float_session_factory=lambda _path: _FloatSession(),
-        horizon_runtime_factory=lambda _path: _FakeHorizonRuntime(),
+        float_session_factory=lambda _path: float_session,
+        horizon_runtime_factory=lambda _path: horizon_runtime,
         require_horizon_runtime=False,
         **kwargs,
     )
@@ -293,6 +314,59 @@ def test_horizon_parity_reports_raw_and_same_manifest_decoded_depth(tmp_path: Pa
     )
     compiled_bin = report["artifacts"]["compiled_bin"]
     assert compiled_bin["sha256"] == sha256_file(compiled_bin["path"])
+
+
+def test_horizon_parity_reports_small_quantized_raw_overshoot_without_clipping(
+    tmp_path: Path,
+):
+    paths = _write_contracts(tmp_path)
+    quantized_raw = np.zeros(EXPECTED_RAW_SHAPE, dtype=np.float32)
+    quantized_raw.flat[0] = -4.0001
+    quantized_raw.flat[1] = 5.00015
+
+    report = _verify(
+        paths,
+        diagnostic=True,
+        horizon_runtime=_FakeHorizonRuntime(quantized_raw),
+    )
+
+    expected_raw_mae = np.abs(quantized_raw.astype(np.float64)).mean()
+    assert report["aggregate"]["raw_log_depth"][
+        "mean_abs_error"
+    ] == pytest.approx(expected_raw_mae)
+    quantized_range = report["aggregate"]["quantized_raw_range"]
+    assert quantized_range["minimum"] == pytest.approx(-4.0001)
+    assert quantized_range["maximum"] == pytest.approx(5.00015)
+    assert quantized_range["allowed_overshoot"] == pytest.approx(
+        QUANTIZED_RAW_RANGE_TOLERANCE
+    )
+    assert quantized_range["overshoot"]["below_lower_count"] == 1
+    assert quantized_range["overshoot"]["above_upper_count"] == 1
+    assert quantized_range["overshoot"]["total_count"] == 2
+    assert quantized_range["overshoot"]["max"] == pytest.approx(0.00015, rel=1e-2)
+    assert report["samples"][0]["quantized_raw_range"] == quantized_range
+
+
+def test_horizon_parity_rejects_quantized_raw_beyond_small_overshoot(tmp_path: Path):
+    paths = _write_contracts(tmp_path)
+
+    with pytest.raises(ValueError, match="quantized log_depth violates manifest"):
+        _verify(
+            paths,
+            diagnostic=True,
+            horizon_runtime=_FakeHorizonRuntime(5.0003),
+        )
+
+
+def test_horizon_parity_keeps_strict_float_raw_range_tolerance(tmp_path: Path):
+    paths = _write_contracts(tmp_path)
+
+    with pytest.raises(ValueError, match="float log_depth violates manifest"):
+        _verify(
+            paths,
+            diagnostic=True,
+            float_session=_FloatSession(5.00002),
+        )
 
 
 def test_horizon_parity_thresholds_are_explicit_and_fail_closed(tmp_path: Path):
