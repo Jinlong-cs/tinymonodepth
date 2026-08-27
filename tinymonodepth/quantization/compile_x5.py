@@ -22,6 +22,14 @@ from ..preprocess import image_paths, sample_paths
 from .calibration import write_calibration_tensors
 from .config import optimization_directives, write_config
 
+RUNTIME_COLOR_CONTRACT = f"nv12_{DEFAULT_INPUT_SPACE_AND_RANGE}"
+HORIZON_V128_IMAGE_DIGEST = "sha256:e1957f66891442f9598e9c894962ff7614e2961ff4fee9e043ed0de28a4862e8"
+HORIZON_V128_VERSIONS = {
+    "hb_mapper": "1.24.3",
+    "hbdk": "3.49.15",
+    "hbrt": "3.15.55.0",
+}
+
 
 def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(description="Prepare and run Horizon RDK X5 PTQ/compile for YOLO26-Depth.")
@@ -108,6 +116,11 @@ def _validate_manifest(manifest_path: Path, onnx_path: Path, shape: ImageShape) 
         else [1, 1, shape.height // 4, shape.width // 4]
     )
     expected_output_name = "depth" if profile == "full" else "log_depth"
+    expected_output_meaning = (
+        "positive depth in model units"
+        if profile == "full"
+        else "clamp(raw_log_depth, -4, 5)"
+    )
     import onnx
 
     graph = onnx.load(str(onnx_path), load_external_data=False).graph
@@ -127,6 +140,10 @@ def _validate_manifest(manifest_path: Path, onnx_path: Path, shape: ImageShape) 
             manifest.get("input", {}).get("runtime_space_and_range"),
             DEFAULT_INPUT_SPACE_AND_RANGE,
         ),
+        "input geometry": (
+            manifest.get("input", {}).get("geometry"),
+            "identity 640x352; any resize must be recorded by consumer",
+        ),
         "output name": (manifest.get("output", {}).get("name"), expected_output_name),
         "actual output name": (graph.output[0].name, expected_output_name),
         "output shape": (manifest.get("output", {}).get("shape"), expected_output_shape),
@@ -134,6 +151,14 @@ def _validate_manifest(manifest_path: Path, onnx_path: Path, shape: ImageShape) 
         "output layout": (manifest.get("output", {}).get("layout"), "NCHW"),
         "manifest output dtype": (manifest.get("output", {}).get("dtype"), "FLOAT"),
         "actual output dtype": (output_type, "FLOAT"),
+        "output meaning": (
+            manifest.get("output", {}).get("meaning"),
+            expected_output_meaning,
+        ),
+        "output quantization": (
+            manifest.get("output", {}).get("quantization"),
+            "float ONNX; Horizon dtype/scale must be read from compiled tensor properties",
+        ),
     }
     for label, (actual, expected) in checks.items():
         if actual != expected:
@@ -154,11 +179,27 @@ def _validate_manifest(manifest_path: Path, onnx_path: Path, shape: ImageShape) 
         calibration_values[key] = value
     if calibration_values["cal_a"] <= 0.0:
         raise ValueError("export manifest calibration cal_a must be positive")
+    expected_formula = (
+        "exp(cal_a * log_depth + cal_b)"
+        if profile == "lowres"
+        else "already applied in graph"
+    )
+    if calibration.get("formula") != expected_formula:
+        raise ValueError(
+            f"{profile} export manifest must record calibration formula "
+            f"{expected_formula!r}"
+        )
+    if calibration.get("log_clamp") != [-4.0, 5.0]:
+        raise ValueError(
+            f"{profile} export manifest must record log_clamp [-4.0, 5.0]"
+        )
     if profile == "lowres":
-        if calibration.get("log_clamp") != [-4.0, 5.0]:
-            raise ValueError("lowres export manifest must record log_clamp [-4.0, 5.0]")
         if calibration.get("resize") != "bilinear align_corners=False":
             raise ValueError("lowres export manifest must record bilinear align_corners=False")
+    elif calibration.get("resize") != "none; graph output is full resolution":
+        raise ValueError(
+            "full export manifest must record no host resize because graph output is full resolution"
+        )
     return manifest
 
 
@@ -171,6 +212,46 @@ def _find_artifact(root: Path, suffix: str, expected: Path) -> Path | None:
     if len(candidates) > 1:
         raise RuntimeError(f"multiple compiler artifacts match {suffix}: {candidates}")
     return None
+
+
+def _compile_output_contract(export_data: dict, shape: ImageShape) -> dict:
+    profile = export_data["profile"]
+    calibration = export_data["calibration"]
+    raw_output = export_data["output"]
+    if profile == "lowres":
+        decode = {
+            "formula": "exp(cal_a * log_depth + cal_b)",
+            "cal_a": float(calibration["cal_a"]),
+            "cal_b": float(calibration["cal_b"]),
+            "log_clamp": [-4.0, 5.0],
+            "resize": "bilinear align_corners=False",
+        }
+    else:
+        decode = {
+            "formula": "identity; calibration already applied in graph",
+            "cal_a": float(calibration["cal_a"]),
+            "cal_b": float(calibration["cal_b"]),
+            "log_clamp": None,
+            "resize": "none; graph output is full resolution",
+        }
+    return {
+        "profile": profile,
+        "raw": {
+            "name": raw_output["name"],
+            "shape": raw_output["shape"],
+            "layout": raw_output["layout"],
+            "dtype": raw_output["dtype"],
+            "meaning": raw_output.get("meaning"),
+        },
+        "decode": decode,
+        "decoded": {
+            "name": "depth",
+            "shape": [1, 1, shape.height, shape.width],
+            "layout": "NCHW",
+            "dtype": "FLOAT",
+            "semantics": "metric_depth_meters",
+        },
+    }
 
 
 def compile_x5(
@@ -221,7 +302,10 @@ def compile_x5(
         manifest_path=output_path / "calibration_manifest.json",
     )
     compiler_output_dir.mkdir(parents=True, exist_ok=True)
-    prefix = f"{onnx_path.stem}_bayese_{shape.width}x{shape.height}_nv12"
+    prefix = (
+        f"{onnx_path.stem}_bayese_{shape.width}x{shape.height}_"
+        f"{RUNTIME_COLOR_CONTRACT}"
+    )
     config_path = output_path / "config.yaml"
     write_config(
         config_path,
@@ -279,12 +363,25 @@ def compile_x5(
             "shape": shape.as_nchw(),
             "runtime_format": "NV12",
             "input_space_and_range": DEFAULT_INPUT_SPACE_AND_RANGE,
+            "runtime_color_contract": RUNTIME_COLOR_CONTRACT,
+            "producer_conversion": "BGR -> I420 -> NV12 (BT.601 video range)",
             "march": "bayes-e",
+        },
+        "output_contract": _compile_output_contract(export_data, shape),
+        "artifact_identity": {
+            "prefix": prefix,
+            "bin_filename": f"{prefix}.bin",
+            "quantized_onnx_filename": f"{prefix}_quantized_model.onnx",
         },
         "quantized": quantized,
         "quantization_policy": "all-int16-requested" if quantized == "int16" else "default-int8-requested",
         "optimization": optimization_directives(quantized),
         "docker_image": docker_image,
+        "required_toolchain": {
+            "image": DEFAULT_DOCKER_IMAGE,
+            "image_digest": HORIZON_V128_IMAGE_DIGEST,
+            "versions": HORIZON_V128_VERSIONS,
+        },
         "execution": {
             "mode": "prepare-only" if prepare_only else "managed-docker",
             "status_authority": "compile_x5.py",

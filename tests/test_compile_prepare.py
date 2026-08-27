@@ -47,14 +47,25 @@ def _write_export_contract(
             "range": "0..1",
             "runtime_format": "NV12",
             "runtime_space_and_range": "bt601_video",
+            "geometry": "identity 640x352; any resize must be recorded by consumer",
         },
         "output": {
             "name": "depth",
             "shape": [input_shape[0], 1, input_shape[2], input_shape[3]],
             "layout": "NCHW",
             "dtype": TensorProto.DataType.Name(tensor_type),
+            "meaning": "positive depth in model units",
+            "quantization": (
+                "float ONNX; Horizon dtype/scale must be read from compiled tensor properties"
+            ),
         },
-        "calibration": {"cal_a": 1.0, "cal_b": 0.0},
+        "calibration": {
+            "cal_a": 1.0,
+            "cal_b": 0.0,
+            "formula": "already applied in graph",
+            "log_clamp": [-4.0, 5.0],
+            "resize": "none; graph output is full resolution",
+        },
         "onnx": {"sha256": sha256_file(onnx_path)},
     }
     manifest_path.write_text(json.dumps(manifest), encoding="utf-8")
@@ -79,12 +90,29 @@ def test_prepare_only_writes_reproducible_contract(tmp_path: Path):
     assert result["status"] == "prepared"
     assert result["input"]["runtime_format"] == "NV12"
     assert result["input"]["input_space_and_range"] == "bt601_video"
+    assert result["input"]["runtime_color_contract"] == "nv12_bt601_video"
+    assert result["artifact_identity"] == {
+        "prefix": "model_bayese_64x32_nv12_bt601_video",
+        "bin_filename": "model_bayese_64x32_nv12_bt601_video.bin",
+        "quantized_onnx_filename": (
+            "model_bayese_64x32_nv12_bt601_video_quantized_model.onnx"
+        ),
+    }
+    assert result["output_contract"]["profile"] == "full"
+    assert result["output_contract"]["decode"]["cal_a"] == 1.0
+    assert result["output_contract"]["decode"]["cal_b"] == 0.0
+    assert result["output_contract"]["decoded"]["shape"] == [1, 1, 32, 64]
+    assert result["output_contract"]["decoded"]["semantics"] == "metric_depth_meters"
+    assert result["required_toolchain"]["versions"]["hb_mapper"] == "1.24.3"
     assert result["quantized"] == "int16"
     assert result["quantization_policy"] == "all-int16-requested"
     assert result["execution"]["mode"] == "prepare-only"
     assert result["export_manifest_sha256"] == sha256_file(export_manifest)
     output = tmp_path / "outputs/candidate"
     assert (output / "config.yaml").is_file()
+    assert "model_bayese_64x32_nv12_bt601_video" in (
+        output / "config.yaml"
+    ).read_text(encoding="utf-8")
     assert (output / "calibration_manifest.json").is_file()
     assert (output / "compile_manifest.json").is_file()
 
