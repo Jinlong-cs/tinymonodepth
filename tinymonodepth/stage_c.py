@@ -9,6 +9,7 @@ import json
 import math
 import platform
 import re
+import subprocess
 import sys
 from collections import Counter
 from contextlib import contextmanager
@@ -44,6 +45,7 @@ from .micro_overfit import (
 )
 
 STAGE_C_EPOCHS = 5
+STAGE_C_EPOCH_CHOICES = (5, 20)
 STAGE_C_BATCH = 8
 STAGE_C_NBS = 8
 STAGE_C_SEED = 42
@@ -53,10 +55,29 @@ SOURCE_DATA_YAML_SHA256 = "e57efef42c12b68bce6f30c8cdf20198607575f9bbd7c9f574993
 SOURCE_TRAIN_LIST_SHA256 = "ab6d766b9e5a5a9a28baeb611efecab5da8e4d34fe50887021f33bce83a6e7ab"
 SOURCE_VAL_LIST_SHA256 = "0822238ce5528e201336aa8e2064c3e89451f645723a84de6b7b63c013775549"
 SOURCE_DATASET_IDENTITY_SHA256 = "4a235a90689dabc6a32df8335c3cc2ec6ba3d65bfd83d6322794840ca12980cc"
+SOURCE_TRAIN_MEMBERSHIP_SHA256 = "26911f570b828ca976b8071d0088bb22193d30f9445f6041bf4006940ee48a16"
+SOURCE_VAL_MEMBERSHIP_SHA256 = "fa62763470ef6051bc9b37df5ef4a3bb87471fcdd78d16fb1e6f59ee352ef549"
 OFFICIAL_PT_SHA256 = "befed1b8561d8b2eaa66274b070cdfc9c44853bda6d6d62a04759f9383af74e9"
 UPSTREAM_DEPTH_FORWARD_SHA256 = "300a98f15f4a75c167be9f3489f3a09b412ee674346fb1986306dfdc8140f659"
 
+SOURCE_IDENTITY_PATHS = (
+    "run_stage_c.py",
+    "tinymonodepth/__init__.py",
+    "tinymonodepth/checkpoint.py",
+    "tinymonodepth/contracts.py",
+    "tinymonodepth/diagnostics.py",
+    "tinymonodepth/evaluation.py",
+    "tinymonodepth/hashing.py",
+    "tinymonodepth/micro_overfit.py",
+    "tinymonodepth/preprocess.py",
+    "tinymonodepth/stage_c.py",
+    "tinymonodepth/training.py",
+    "tests/test_stage_c.py",
+)
+
 SOURCE_COUNTS = {"train": 2903, "val": 768}
+SOURCE_VALID_PIXEL_COUNT = 163_912_907
+SOURCE_TRUE_HEAD_TOTAL_COUNT = 10_813_440
 SOURCE_SCENE_COUNTS = {
     "train": {
         "corridor_newrig_20260824_142655": 1188,
@@ -80,6 +101,10 @@ BASELINE = {
 }
 FIVE_EPOCH_EPE_IMPROVEMENT_MIN = 0.10
 FIVE_EPOCH_RMSE_IMPROVEMENT_MIN = 0.30
+TWENTY_EPOCH_EPE_MAX_M = 2.75
+TWENTY_EPOCH_RMSE_MAX_M = 7.71
+TWENTY_EPOCH_SATURATION_REDUCTION_MIN = 0.90
+TWENTY_EPOCH_SCENE_RMSE_REGRESSION_MAX = 0.10
 
 
 @dataclass(frozen=True)
@@ -90,6 +115,7 @@ class RunConfig:
     device: str
     lane: str
     source_commit: str
+    epochs: int = STAGE_C_EPOCHS
 
 
 def _utc_now() -> str:
@@ -120,19 +146,55 @@ def _write_json(path: Path, payload: Any) -> None:
     temporary.replace(path)
 
 
+def _json_payload_sha256(payload: Any) -> str:
+    serialized = json.dumps(_jsonable(payload), indent=2, sort_keys=True) + "\n"
+    return hashlib.sha256(serialized.encode()).hexdigest()
+
+
 def source_code_identity(source_commit: str) -> dict[str, Any]:
-    """Record the immutable local commit plus the exact files copied to the execution host."""
+    """Bind every Stage-C runtime dependency to the checked-out immutable Git commit."""
     if re.fullmatch(r"[0-9a-f]{40}", source_commit) is None:
         raise ValueError("Stage C --source-commit must be a full lowercase 40-hex Git commit")
     root = Path(__file__).resolve().parents[1]
-    relative_paths = ("run_stage_c.py", "tinymonodepth/stage_c.py", "tests/test_stage_c.py")
+    try:
+        head = subprocess.run(
+            ["git", "-C", str(root), "rev-parse", "HEAD"],
+            check=True,
+            capture_output=True,
+            text=True,
+        ).stdout.strip()
+    except (OSError, subprocess.CalledProcessError) as exc:
+        raise RuntimeError(f"Stage C source root is not a readable Git checkout: {root}") from exc
+    if head != source_commit:
+        raise ValueError(f"Stage C source HEAD mismatch: got {head}, expected {source_commit}")
     files = {}
-    for relative in relative_paths:
+    for relative in SOURCE_IDENTITY_PATHS:
         path = root / relative
         if not path.is_file():
             raise FileNotFoundError(f"Stage C source identity file is missing: {path}")
-        files[relative] = sha256_file(path)
-    return {"commit": source_commit, "root": str(root), "files": files}
+        live_sha = sha256_file(path)
+        try:
+            committed = subprocess.run(
+                ["git", "-C", str(root), "show", f"{source_commit}:{relative}"],
+                check=True,
+                capture_output=True,
+            ).stdout
+        except (OSError, subprocess.CalledProcessError) as exc:
+            raise RuntimeError(f"Stage C source file is not present in commit {source_commit}: {relative}") from exc
+        committed_sha = hashlib.sha256(committed).hexdigest()
+        if live_sha != committed_sha:
+            raise ValueError(
+                f"Stage C source file differs from commit {source_commit}: {relative} "
+                f"live={live_sha} committed={committed_sha}"
+            )
+        files[relative] = live_sha
+    return {
+        "commit": source_commit,
+        "git_head": head,
+        "commit_verified": True,
+        "root": str(root),
+        "files": files,
+    }
 
 
 def _membership_sha256(membership: Sequence[tuple[str, str]]) -> str:
@@ -383,7 +445,7 @@ def verify_forward_and_gradient_contract(head: torch.nn.Module) -> dict[str, Any
 
 
 class StageCTrainer(DepthTrainer):
-    """Five-epoch native trainer with exact update and recovery fail-closed checks."""
+    """Frozen native trainer with exact update and recovery fail-closed checks."""
 
     def __init__(self, cfg=DEFAULT_CFG, overrides: dict[str, Any] | None = None, _callbacks=None) -> None:
         custom = dict(overrides or {})
@@ -391,6 +453,7 @@ class StageCTrainer(DepthTrainer):
             self.stage_c_cache_dir = Path(custom.pop("_stage_c_cache_dir")).resolve()
             self.expected_membership = dict(custom.pop("_stage_c_membership"))
             self.stage_c_lane = str(custom.pop("_stage_c_lane"))
+            self.stage_c_epochs = int(custom.pop("_stage_c_epochs"))
         except KeyError as exc:
             raise ValueError(f"StageCTrainer is missing private override {exc.args[0]}") from exc
         self._pipeline_build_count = 0
@@ -402,6 +465,8 @@ class StageCTrainer(DepthTrainer):
             raise ValueError("Stage C requires one process and forbids DDP")
         if self.stage_c_lane not in STAGE_C_LANES:
             raise ValueError(f"invalid Stage C trainer lane: {self.stage_c_lane}")
+        if self.stage_c_epochs not in STAGE_C_EPOCH_CHOICES:
+            raise ValueError(f"invalid Stage C epoch count: {self.stage_c_epochs}")
         self.stage_c_cache_dir.mkdir(parents=True, exist_ok=True)
 
     def build_dataset(self, img_path: str, mode: str = "train", batch: int | None = None):
@@ -437,7 +502,7 @@ class StageCTrainer(DepthTrainer):
             failures.append(f"batch={self.batch_size}/{self.args.batch}")
         if self.args.nbs != STAGE_C_NBS or self.accumulate != 1:
             failures.append(f"nbs/accumulate={self.args.nbs}/{self.accumulate}")
-        if self.epochs != STAGE_C_EPOCHS or self.args.time is not None:
+        if self.epochs != self.stage_c_epochs or self.args.time is not None:
             failures.append(f"epochs/time={self.epochs}/{self.args.time}")
         if self.args.amp is not False or self.args.compile is not False:
             failures.append(f"amp/compile={self.args.amp}/{self.args.compile}")
@@ -523,20 +588,20 @@ class StageCTrainer(DepthTrainer):
 
     def _assert_exact_completion(self) -> None:
         updates_per_epoch = math.ceil(SOURCE_COUNTS["train"] / STAGE_C_BATCH)
-        expected_updates = STAGE_C_EPOCHS * updates_per_epoch
+        expected_updates = self.stage_c_epochs * updates_per_epoch
         if self.optimizer_update_count != expected_updates or int(self.ema.updates) != expected_updates:
             raise RuntimeError(
                 f"Stage C ended at optimizer/EMA {self.optimizer_update_count}/{int(self.ema.updates)}, "
                 f"expected {expected_updates}/{expected_updates}"
             )
-        if self.epoch != STAGE_C_EPOCHS - 1:
-            raise RuntimeError(f"Stage C ended at epoch {self.epoch}, expected {STAGE_C_EPOCHS - 1}")
-        expected_names = [f"epoch{epoch}.pt" for epoch in range(STAGE_C_EPOCHS)]
+        if self.epoch != self.stage_c_epochs - 1:
+            raise RuntimeError(f"Stage C ended at epoch {self.epoch}, expected {self.stage_c_epochs - 1}")
+        expected_names = [f"epoch{epoch}.pt" for epoch in range(self.stage_c_epochs)]
         actual_names = sorted(
             (path.name for path in self.wdir.glob("epoch*.pt")),
             key=lambda name: int(name.removeprefix("epoch").removesuffix(".pt")),
         )
-        if actual_names != expected_names or len(self.epoch_records) != STAGE_C_EPOCHS:
+        if actual_names != expected_names or len(self.epoch_records) != self.stage_c_epochs:
             raise RuntimeError(f"Stage C epoch checkpoint set drift: {actual_names}")
         _assert_identity_calibration(self.ema.ema, "Stage C final EMA")
 
@@ -546,24 +611,14 @@ class StageCTrainer(DepthTrainer):
         self._assert_exact_completion()
 
 
-def training_overrides(config: RunConfig, source_audit: Mapping[str, Any]) -> dict[str, Any]:
-    device = str(config.device).strip()
-    if not device or "," in device:
-        raise ValueError("Stage C requires one explicit device and forbids DDP syntax")
-    if config.lane not in STAGE_C_LANES:
-        raise ValueError(f"unsupported Stage C lane: {config.lane}")
-    output = config.output_dir.resolve()
-    memberships = {
-        split: source_audit["splits"][split]["membership_sha256"] for split in ("train", "val")
-    }
+def _frozen_training_override_values(epochs: int) -> dict[str, Any]:
+    """Return the path- and lane-independent Stage-C optimization contract."""
     return {
-        "data": str(config.data.resolve()),
-        "epochs": STAGE_C_EPOCHS,
+        "epochs": epochs,
         "batch": STAGE_C_BATCH,
         "nbs": STAGE_C_NBS,
         "imgsz": NATIVE_HW[1],
         "workers": 0,
-        "device": device,
         "optimizer": "AdamW",
         "lr0": 1e-4,
         "momentum": 0.9,
@@ -606,13 +661,33 @@ def training_overrides(config: RunConfig, source_audit: Mapping[str, Any]) -> di
         "multi_scale": 0.0,
         "close_mosaic": 0,
         "fraction": 1.0,
-        "project": str(output),
-        "name": "train",
         "exist_ok": True,
         "resume": False,
+    }
+
+
+def training_overrides(config: RunConfig, source_audit: Mapping[str, Any]) -> dict[str, Any]:
+    device = str(config.device).strip()
+    if not device or "," in device:
+        raise ValueError("Stage C requires one explicit device and forbids DDP syntax")
+    if config.lane not in STAGE_C_LANES:
+        raise ValueError(f"unsupported Stage C lane: {config.lane}")
+    if config.epochs not in STAGE_C_EPOCH_CHOICES:
+        raise ValueError(f"Stage C epochs must be one of {STAGE_C_EPOCH_CHOICES}, got {config.epochs}")
+    output = config.output_dir.resolve()
+    memberships = {
+        split: source_audit["splits"][split]["membership_sha256"] for split in ("train", "val")
+    }
+    return {
+        "data": str(config.data.resolve()),
+        "device": device,
+        **_frozen_training_override_values(config.epochs),
+        "project": str(output),
+        "name": "train",
         "_stage_c_cache_dir": str(output / "cache"),
         "_stage_c_membership": memberships,
         "_stage_c_lane": config.lane,
+        "_stage_c_epochs": config.epochs,
     }
 
 
@@ -697,10 +772,12 @@ def _curve_row(epoch: int, updates: int, checkpoint: Path, report: Mapping[str, 
     }
 
 
-def evaluate_five_epoch_gate(rows: Sequence[Mapping[str, Any]]) -> dict[str, Any]:
+def _validated_gate_rows(
+    rows: Sequence[Mapping[str, Any]], expected_epoch_count: int
+) -> dict[int, Mapping[str, Any]]:
     by_epoch = {int(row["epoch"]): row for row in rows}
-    expected_epochs = set(range(STAGE_C_EPOCHS))
-    if len(rows) != STAGE_C_EPOCHS or set(by_epoch) != expected_epochs:
+    expected_epochs = set(range(expected_epoch_count))
+    if len(rows) != expected_epoch_count or set(by_epoch) != expected_epochs:
         raise ValueError(f"Stage C curve epoch set drift: {sorted(by_epoch)}")
     for epoch, row in by_epoch.items():
         for key in ("epe_m", "rmse_m", "scale_ratio", "coverage", "pred_gt_8m_fraction"):
@@ -709,6 +786,15 @@ def evaluate_five_epoch_gate(rows: Sequence[Mapping[str, Any]]) -> dict[str, Any
                 raise ValueError(f"Stage C epoch {epoch} has non-finite {key}")
         if int(row["image_count"]) != SOURCE_COUNTS["val"]:
             raise ValueError(f"Stage C epoch {epoch} validation count drift")
+        if int(row["pixel_count"]) != SOURCE_VALID_PIXEL_COUNT:
+            raise ValueError(f"Stage C epoch {epoch} valid-pixel count drift")
+        if int(row["true_head_total_count"]) != SOURCE_TRUE_HEAD_TOTAL_COUNT:
+            raise ValueError(f"Stage C epoch {epoch} true-head denominator drift")
+    return by_epoch
+
+
+def evaluate_five_epoch_gate(rows: Sequence[Mapping[str, Any]]) -> dict[str, Any]:
+    by_epoch = _validated_gate_rows(rows, STAGE_C_EPOCHS)
     final = by_epoch[STAGE_C_EPOCHS - 1]
     epe_improvement = 1.0 - float(final["epe_m"]) / BASELINE["epe_m"]
     rmse_improvement = 1.0 - float(final["rmse_m"]) / BASELINE["rmse_m"]
@@ -734,6 +820,637 @@ def evaluate_five_epoch_gate(rows: Sequence[Mapping[str, Any]]) -> dict[str, Any
     }
 
 
+def evaluate_twenty_epoch_gate(rows: Sequence[Mapping[str, Any]]) -> dict[str, Any]:
+    """Evaluate one 20-epoch lane before the required matched-lane comparison."""
+    expected_epoch_count = 20
+    by_epoch = _validated_gate_rows(rows, expected_epoch_count)
+    final = by_epoch[expected_epoch_count - 1]
+    expected_scenes = SOURCE_SCENE_COUNTS["val"]
+    actual_scenes = final.get("per_scene", {})
+    scene_counts = {
+        scene: int(report.get("image_count", -1))
+        for scene, report in actual_scenes.items()
+        if isinstance(report, Mapping)
+    }
+    checks = {
+        "raw_epe_le_2p75m": float(final["epe_m"]) <= TWENTY_EPOCH_EPE_MAX_M,
+        "raw_rmse_le_7p71m": float(final["rmse_m"]) <= TWENTY_EPOCH_RMSE_MAX_M,
+        "finite_positive_coverage_100pct": float(final["coverage"]) == 1.0,
+        "invalid_nonfinite_count_zero": int(final["invalid_nonfinite_count"]) == 0,
+        "invalid_nonpositive_count_zero": int(final["invalid_nonpositive_count"]) == 0,
+        "validation_scenes_complete": scene_counts == expected_scenes,
+    }
+    eligibility_passed = all(checks.values())
+    return {
+        "passed": None if eligibility_passed else False,
+        "status": "pending_matched_comparison" if eligibility_passed else "ineligible",
+        "eligibility_passed": eligibility_passed,
+        "scope": "single-lane 20-epoch eligibility; promotion still requires matched control comparison",
+        "checks": checks,
+        "thresholds": {
+            "epe_max_m": TWENTY_EPOCH_EPE_MAX_M,
+            "rmse_max_m": TWENTY_EPOCH_RMSE_MAX_M,
+        },
+        "comparative_checks_pending": [
+            "true-head saturation reduction >=90% versus matched control",
+            "both front validation scenes improve under the frozen comparison baseline",
+            "no front validation scene regresses >10%",
+        ],
+        "final": dict(final),
+    }
+
+
+def _is_sha256(value: Any) -> bool:
+    return isinstance(value, str) and re.fullmatch(r"[0-9a-f]{64}", value) is not None
+
+
+def _validate_source_identity(
+    manifest: Mapping[str, Any], expected_lane: str, trusted_source_identity: Mapping[str, Any]
+) -> None:
+    source = manifest.get("source_code", {})
+    commit = source.get("commit")
+    if (
+        not isinstance(commit, str)
+        or re.fullmatch(r"[0-9a-f]{40}", commit) is None
+        or source.get("git_head") != commit
+        or source.get("commit_verified") is not True
+    ):
+        raise ValueError(f"Stage C {expected_lane} source commit proof drift")
+    files = source.get("files")
+    if not isinstance(files, Mapping) or set(files) != set(SOURCE_IDENTITY_PATHS):
+        raise ValueError(f"Stage C {expected_lane} source file identity set drift")
+    if any(not _is_sha256(files[path]) for path in SOURCE_IDENTITY_PATHS):
+        raise ValueError(f"Stage C {expected_lane} source file SHA drift")
+    if dict(source) != dict(trusted_source_identity):
+        raise ValueError(f"Stage C {expected_lane} source identity is not trusted by the current checkout")
+
+
+def _validate_environment(manifest: Mapping[str, Any], expected_lane: str) -> None:
+    environment = manifest.get("environment", {})
+    expected_keys = {
+        "python",
+        "executable",
+        "platform",
+        "torch",
+        "torch_cuda",
+        "cuda_available",
+        "cuda_devices",
+        "ultralytics",
+    }
+    if not isinstance(environment, Mapping) or set(environment) != expected_keys:
+        raise ValueError(f"Stage C {expected_lane} environment field set drift")
+    if (
+        not str(environment["python"]).startswith("3.12.3 ")
+        or not str(environment["executable"]).endswith("/.venv/bin/python")
+        or not str(environment["platform"]).startswith("Linux-")
+        or environment["torch"] != "2.13.0+cu130"
+        or environment["torch_cuda"] != "13.0"
+        or environment["cuda_available"] is not True
+        or environment["cuda_devices"] != ["NVIDIA GeForce RTX 5090 D v2"]
+        or environment["ultralytics"] != "8.4.130"
+    ):
+        raise ValueError(f"Stage C {expected_lane} frozen environment drift")
+
+
+def _validate_source_audit(manifest: Mapping[str, Any], expected_lane: str) -> None:
+    source_audit = manifest.get("source_audit", {})
+    if (
+        source_audit.get("schema_version") != 1
+        or source_audit.get("data_yaml_sha256") != SOURCE_DATA_YAML_SHA256
+        or source_audit.get("dataset_identity_sha256") != SOURCE_DATASET_IDENTITY_SHA256
+        or source_audit.get("test_split_opened") is not False
+        or int(source_audit.get("train_val_overlap", -1)) != 0
+        or not isinstance(source_audit.get("data_yaml"), str)
+    ):
+        raise ValueError(f"Stage C {expected_lane} source audit drift")
+    splits = source_audit.get("splits")
+    if not isinstance(splits, Mapping) or set(splits) != {"train", "val"}:
+        raise ValueError(f"Stage C {expected_lane} split identity set drift")
+    expected_list_sha = {"train": SOURCE_TRAIN_LIST_SHA256, "val": SOURCE_VAL_LIST_SHA256}
+    expected_membership_sha = {
+        "train": SOURCE_TRAIN_MEMBERSHIP_SHA256,
+        "val": SOURCE_VAL_MEMBERSHIP_SHA256,
+    }
+    for split in ("train", "val"):
+        report = splits[split]
+        if (
+            not isinstance(report, Mapping)
+            or int(report.get("count", -1)) != SOURCE_COUNTS[split]
+            or report.get("list_sha256") != expected_list_sha[split]
+            or report.get("membership_sha256") != expected_membership_sha[split]
+            or report.get("scene_counts") != SOURCE_SCENE_COUNTS[split]
+            or not isinstance(report.get("list"), str)
+        ):
+            raise ValueError(f"Stage C {expected_lane} {split} split identity drift")
+
+
+def _validate_effective_overrides(manifest: Mapping[str, Any], expected_lane: str) -> None:
+    overrides = manifest.get("effective_overrides", {})
+    static = _frozen_training_override_values(20)
+    dynamic_keys = {
+        "data",
+        "device",
+        "project",
+        "name",
+        "_stage_c_cache_dir",
+        "_stage_c_membership",
+        "_stage_c_lane",
+        "_stage_c_epochs",
+    }
+    if not isinstance(overrides, Mapping) or set(overrides) != set(static) | dynamic_keys:
+        raise ValueError(f"Stage C {expected_lane} effective override field set drift")
+    if {key: overrides.get(key) for key in static} != static:
+        raise ValueError(f"Stage C {expected_lane} frozen optimization override drift")
+    source_audit = manifest["source_audit"]
+    project = overrides.get("project")
+    cache_dir = overrides.get("_stage_c_cache_dir")
+    if (
+        overrides.get("data") != source_audit.get("data_yaml")
+        or overrides.get("device") != "0"
+        or overrides.get("name") != "train"
+        or not isinstance(project, str)
+        or not project
+        or not isinstance(cache_dir, str)
+        or str(Path(cache_dir).parent) != str(Path(project))
+        or Path(cache_dir).name != "cache"
+        or overrides.get("_stage_c_membership")
+        != {"train": SOURCE_TRAIN_MEMBERSHIP_SHA256, "val": SOURCE_VAL_MEMBERSHIP_SHA256}
+        or overrides.get("_stage_c_lane") != expected_lane
+        or overrides.get("_stage_c_epochs") != 20
+    ):
+        raise ValueError(f"Stage C {expected_lane} dynamic override drift")
+
+
+def _validate_forward_contracts(manifest: Mapping[str, Any], expected_lane: str) -> None:
+    expected_lane_contract = {
+        "lane": expected_lane,
+        "patched": expected_lane == "clamp-ste",
+        "upstream_forward_sha256": UPSTREAM_DEPTH_FORWARD_SHA256,
+        "forward_semantics": "hard clamp [-4,5] then exp",
+        "backward_semantics": (
+            "identity through clamp" if expected_lane == "clamp-ste" else "official hard-clamp gradient"
+        ),
+    }
+    if manifest.get("lane_contract") != expected_lane_contract:
+        raise ValueError(f"Stage C {expected_lane} lane execution contract drift")
+    forward = manifest.get("forward_gradient_contract", {})
+    expected_probe = {
+        "upstream_forward_sha256": UPSTREAM_DEPTH_FORWARD_SHA256,
+        "gradient_probe_inputs": [-5.0, 0.0, 6.0],
+        "official_gradient": [0.0, 1.0, 0.0],
+        "straight_through_gradient": [1.0, 1.0, 1.0],
+    }
+    if {key: forward.get(key) for key in expected_probe} != expected_probe:
+        raise ValueError(f"Stage C {expected_lane} gradient proof drift")
+    comparisons = forward.get("comparisons")
+    if not isinstance(comparisons, Mapping) or set(comparisons) != {"train", "eval"}:
+        raise ValueError(f"Stage C {expected_lane} forward comparison set drift")
+    expected_comparison = {"torch_equal": True, "max_abs_diff": 0.0, "shape": [1, 1, 88, 160]}
+    if any(comparisons[mode] != expected_comparison for mode in ("train", "eval")):
+        raise ValueError(f"Stage C {expected_lane} forward equality proof drift")
+
+
+def _matched_manifest_fingerprint(manifest: Mapping[str, Any]) -> dict[str, Any]:
+    source_code = manifest.get("source_code", {})
+    source_audit = manifest.get("source_audit", {})
+    training_contract = dict(manifest.get("training_contract", {}))
+    training_contract.pop("lane", None)
+    overrides = dict(manifest.get("effective_overrides", {}))
+    for key in ("project", "name", "_stage_c_cache_dir", "_stage_c_lane"):
+        overrides.pop(key, None)
+    splits = source_audit.get("splits", {})
+    split_identity = {
+        split: {
+            "count": splits.get(split, {}).get("count"),
+            "list_sha256": splits.get(split, {}).get("list_sha256"),
+            "membership_sha256": splits.get(split, {}).get("membership_sha256"),
+            "scene_counts": splits.get(split, {}).get("scene_counts"),
+        }
+        for split in ("train", "val")
+    }
+    environment = manifest.get("environment", {})
+    step0 = manifest.get("step0", {})
+    return {
+        "source_code": {
+            "commit": source_code.get("commit"),
+            "git_head": source_code.get("git_head"),
+            "commit_verified": source_code.get("commit_verified"),
+            "files": source_code.get("files"),
+        },
+        "source_checkpoint_sha256": manifest.get("source_checkpoint", {}).get("sha256"),
+        "environment": dict(environment),
+        "dataset": {
+            "data_yaml": source_audit.get("data_yaml"),
+            "data_yaml_sha256": source_audit.get("data_yaml_sha256"),
+            "dataset_identity_sha256": source_audit.get("dataset_identity_sha256"),
+            "test_split_opened": source_audit.get("test_split_opened"),
+            "train_val_overlap": source_audit.get("train_val_overlap"),
+            "splits": split_identity,
+        },
+        "training_contract": training_contract,
+        "effective_overrides": overrides,
+        "calibration_reset": manifest.get("calibration_reset"),
+        "step0_semantics": {
+            key: step0.get(key)
+            for key in (
+                "epoch",
+                "updates",
+                "task",
+                "cal_a",
+                "cal_b",
+                "optimizer_present",
+                "ema_present",
+                "train_args",
+            )
+        },
+        "forward_gradient_contract": manifest.get("forward_gradient_contract"),
+    }
+
+
+def _validate_twenty_epoch_manifest(
+    manifest: Mapping[str, Any],
+    curve: Mapping[str, Any],
+    expected_lane: str,
+    trusted_source_identity: Mapping[str, Any],
+) -> None:
+    _validate_source_identity(manifest, expected_lane, trusted_source_identity)
+    _validate_environment(manifest, expected_lane)
+    _validate_source_audit(manifest, expected_lane)
+    _validate_effective_overrides(manifest, expected_lane)
+    _validate_forward_contracts(manifest, expected_lane)
+
+    training = manifest.get("training_contract", {})
+    expected_updates_per_epoch = math.ceil(SOURCE_COUNTS["train"] / STAGE_C_BATCH)
+    expected_updates = 20 * expected_updates_per_epoch
+    expected_training = {
+        "lane": expected_lane,
+        "native_hw": list(NATIVE_HW),
+        "train_rows": SOURCE_COUNTS["train"],
+        "val_rows": SOURCE_COUNTS["val"],
+        "test_split_opened": False,
+        "epochs": 20,
+        "batch": STAGE_C_BATCH,
+        "nbs": STAGE_C_NBS,
+        "accumulate": 1,
+        "updates_per_epoch": expected_updates_per_epoch,
+        "optimizer_updates": expected_updates,
+        "automatic_calibration": False,
+        "oom_auto_batch": False,
+        "nan_recovery": False,
+    }
+    if training != expected_training:
+        raise ValueError(f"Stage C {expected_lane} 20-epoch training contract drift")
+    source_checkpoint = manifest.get("source_checkpoint", {})
+    if (
+        source_checkpoint.get("sha256") != OFFICIAL_PT_SHA256
+        or not isinstance(source_checkpoint.get("path"), str)
+        or Path(source_checkpoint["path"]).name != "yolo26n-depth.pt"
+    ):
+        raise ValueError(f"Stage C {expected_lane} source checkpoint drift")
+
+    calibration_reset = manifest.get("calibration_reset", {})
+    expected_calibration_reset = {
+        "reason": "training loss supervises uncalibrated depth; epoch checkpoints must not retain source eval scale",
+        "source": {"cal_a": 1.0, "cal_b": -0.19384765625},
+        "training": {"cal_a": 1.0, "cal_b": 0.0},
+    }
+    if calibration_reset != expected_calibration_reset:
+        raise ValueError(f"Stage C {expected_lane} calibration reset proof drift")
+
+    step0 = manifest.get("step0", {})
+    expected_step0 = {
+        "epoch": -1,
+        "updates": 0,
+        "task": "depth",
+        "cal_a": 1.0,
+        "cal_b": 0.0,
+        "optimizer_present": False,
+        "ema_present": False,
+    }
+    if (
+        {key: step0.get(key) for key in expected_step0} != expected_step0
+        or not _is_sha256(step0.get("sha256"))
+        or not isinstance(step0.get("path"), str)
+        or int(step0.get("size_bytes", 0)) <= 0
+        or step0.get("ultralytics_version") != "8.4.56"
+    ):
+        raise ValueError(f"Stage C {expected_lane} step0 semantics drift")
+    step0_args = step0.get("train_args", {})
+    if (
+        step0_args.get("model") != source_checkpoint.get("path")
+        or step0_args.get("task") != "depth"
+        or step0_args.get("imgsz") != 768
+        or step0_args.get("single_cls") is not False
+        or not isinstance(step0_args.get("data"), str)
+    ):
+        raise ValueError(f"Stage C {expected_lane} step0 source metadata drift")
+
+    trainer = manifest.get("trainer", {})
+    if (
+        int(trainer.get("epoch_zero_based", -1)) != 19
+        or int(trainer.get("pipeline_build_count", -1)) != 1
+        or int(trainer.get("optimizer_updates", -1)) != expected_updates
+        or int(trainer.get("ema_updates", -1)) != expected_updates
+    ):
+        raise ValueError(f"Stage C {expected_lane} trainer completion drift")
+
+    loader_audit = trainer.get("loader_audit")
+    if not isinstance(loader_audit, Mapping) or set(loader_audit) != {"train", "val"}:
+        raise ValueError(f"Stage C {expected_lane} loader audit set drift")
+    expected_memberships = {
+        "train": SOURCE_TRAIN_MEMBERSHIP_SHA256,
+        "val": SOURCE_VAL_MEMBERSHIP_SHA256,
+    }
+    for split in ("train", "val"):
+        report = loader_audit[split]
+        expected_batches = math.ceil(SOURCE_COUNTS[split] / STAGE_C_BATCH)
+        if (
+            not isinstance(report, Mapping)
+            or int(report.get("count", -1)) != SOURCE_COUNTS[split]
+            or int(report.get("batch", -1)) != STAGE_C_BATCH
+            or int(report.get("batches", -1)) != expected_batches
+            or report.get("drop_last") is not False
+            or report.get("augment") is not False
+            or report.get("rect") is not False
+            or report.get("membership_sha256") != expected_memberships[split]
+            or not isinstance(report.get("label_cache"), str)
+            or not _is_sha256(report.get("label_cache_sha256"))
+        ):
+            raise ValueError(f"Stage C {expected_lane} {split} loader audit drift")
+
+    checkpoints = manifest.get("checkpoints", [])
+    epoch_records = trainer.get("epoch_records", [])
+    rows = curve.get("rows", [])
+    if (
+        not isinstance(checkpoints, list)
+        or len(checkpoints) != 20
+        or not all(isinstance(item, Mapping) for item in checkpoints)
+        or not isinstance(epoch_records, list)
+        or len(epoch_records) != 20
+        or not all(isinstance(item, Mapping) for item in epoch_records)
+        or not isinstance(rows, list)
+        or len(rows) != 20
+        or not all(isinstance(item, Mapping) for item in rows)
+    ):
+        raise ValueError(f"Stage C {expected_lane} checkpoint set drift")
+    frozen_checkpoint_args = _frozen_training_override_values(20)
+    overrides = manifest["effective_overrides"]
+    for epoch in range(20):
+        expected_epoch_updates = (epoch + 1) * expected_updates_per_epoch
+        checkpoint = checkpoints[epoch]
+        record = epoch_records[epoch]
+        row = rows[epoch]
+        checkpoint_path = checkpoint.get("path")
+        checkpoint_sha = checkpoint.get("sha256")
+        if (
+            int(checkpoint.get("expected_epoch_zero_based", -1)) != epoch
+            or int(checkpoint.get("epoch", -1)) != epoch
+            or int(checkpoint.get("updates", -1)) != expected_epoch_updates
+            or checkpoint.get("task") != "depth"
+            or checkpoint.get("cal_a") != 1.0
+            or checkpoint.get("cal_b") != 0.0
+            or checkpoint.get("ultralytics_version") != "8.4.130"
+            or int(checkpoint.get("size_bytes", 0)) <= 0
+            or not isinstance(checkpoint_path, str)
+            or not _is_sha256(checkpoint_sha)
+        ):
+            raise ValueError(f"Stage C {expected_lane} checkpoint {epoch} identity drift")
+        checkpoint_args = checkpoint.get("train_args", {})
+        if (
+            {key: checkpoint_args.get(key) for key in frozen_checkpoint_args} != frozen_checkpoint_args
+            or checkpoint_args.get("data") != overrides.get("data")
+            or checkpoint_args.get("device") != overrides.get("device")
+            or checkpoint_args.get("project") != overrides.get("project")
+            or checkpoint_args.get("name") != "train"
+        ):
+            raise ValueError(f"Stage C {expected_lane} checkpoint {epoch} train args drift")
+        if (
+            int(record.get("epoch_zero_based", -1)) != epoch
+            or int(record.get("optimizer_updates", -1)) != expected_epoch_updates
+            or int(record.get("ema_updates", -1)) != expected_epoch_updates
+            or record.get("path") != checkpoint_path
+            or record.get("sha256") != checkpoint_sha
+        ):
+            raise ValueError(f"Stage C {expected_lane} trainer epoch record {epoch} drift")
+        if (
+            int(row.get("epoch", -1)) != epoch
+            or int(row.get("optimizer_updates", -1)) != expected_epoch_updates
+            or row.get("checkpoint") != checkpoint_path
+            or row.get("checkpoint_sha256") != checkpoint_sha
+        ):
+            raise ValueError(f"Stage C {expected_lane} curve/checkpoint binding drift at epoch {epoch}")
+        scenes = row.get("per_scene")
+        if not isinstance(scenes, Mapping) or set(scenes) != set(SOURCE_SCENE_COUNTS["val"]):
+            raise ValueError(f"Stage C {expected_lane} curve scene set drift at epoch {epoch}")
+        for scene, expected_count in SOURCE_SCENE_COUNTS["val"].items():
+            scene_report = scenes[scene]
+            if not isinstance(scene_report, Mapping):
+                raise ValueError(f"Stage C {expected_lane} curve scene drift: epoch={epoch} scene={scene}")
+            scene_metrics = [scene_report.get(key) for key in ("epe_m", "rmse_m", "scale_ratio")]
+            if (
+                int(scene_report.get("image_count", -1)) != expected_count
+                or int(scene_report.get("true_head_total_count", -1)) != expected_count * 88 * 160
+                or not all(isinstance(value, (int, float)) and math.isfinite(float(value)) for value in scene_metrics)
+            ):
+                raise ValueError(f"Stage C {expected_lane} curve scene drift: epoch={epoch} scene={scene}")
+
+
+def compare_twenty_epoch_lanes(
+    control_manifest: Mapping[str, Any],
+    control_curve: Mapping[str, Any],
+    candidate_manifest: Mapping[str, Any],
+    candidate_curve: Mapping[str, Any],
+    *,
+    trusted_source_identity: Mapping[str, Any],
+) -> dict[str, Any]:
+    """Apply the frozen matched 20-epoch clamp-gradient decision rule."""
+    for label, manifest, curve, expected_lane in (
+        ("control", control_manifest, control_curve, "control"),
+        ("candidate", candidate_manifest, candidate_curve, "clamp-ste"),
+    ):
+        if manifest.get("status") != "completed" or manifest.get("lane") != expected_lane:
+            raise ValueError(f"Stage C {label} manifest status/lane drift")
+        if manifest.get("phase") != "twenty-epoch-extension":
+            raise ValueError(f"Stage C {label} manifest phase drift")
+        if curve.get("protocol") != "Stage A raw/native/identity":
+            raise ValueError(f"Stage C {label} curve protocol drift")
+        if curve.get("lane") != expected_lane or int(curve.get("epochs", -1)) != 20:
+            raise ValueError(f"Stage C {label} curve lane/epoch drift")
+        _validate_twenty_epoch_manifest(manifest, curve, expected_lane, trusted_source_identity)
+        expected_curve_sha = manifest.get("artifacts", {}).get("raw_metric_curve_json_sha256")
+        actual_curve_sha = _json_payload_sha256(curve)
+        if expected_curve_sha != actual_curve_sha:
+            raise ValueError(
+                f"Stage C {label} curve hash mismatch: expected={expected_curve_sha}, actual={actual_curve_sha}"
+            )
+    control_fingerprint = _matched_manifest_fingerprint(control_manifest)
+    candidate_fingerprint = _matched_manifest_fingerprint(candidate_manifest)
+    if control_fingerprint != candidate_fingerprint:
+        raise ValueError("Stage C 20-epoch manifests are not matched outside the declared lane")
+
+    control_gate = evaluate_twenty_epoch_gate(control_curve.get("rows", []))
+    candidate_gate = evaluate_twenty_epoch_gate(candidate_curve.get("rows", []))
+    control_final = control_gate["final"]
+    candidate_final = candidate_gate["final"]
+    control_total = int(control_final["true_head_total_count"])
+    candidate_total = int(candidate_final["true_head_total_count"])
+    if control_total <= 0 or candidate_total != control_total:
+        raise ValueError(
+            f"Stage C saturation denominator mismatch: control={control_total}, candidate={candidate_total}"
+        )
+    control_saturated = int(control_final["true_head_ge_5_count"])
+    candidate_saturated = int(candidate_final["true_head_ge_5_count"])
+    if min(control_saturated, candidate_saturated) < 0 or max(control_saturated, candidate_saturated) > control_total:
+        raise ValueError("Stage C saturation counts are outside [0, true_head_total_count]")
+    if control_saturated == 0:
+        saturation_reduction = None
+        saturation_passed = candidate_saturated == 0
+        saturation_comparison_mode = "both_zero" if candidate_saturated == 0 else "control_zero_candidate_nonzero"
+    else:
+        saturation_reduction = 1.0 - candidate_saturated / control_saturated
+        saturation_passed = saturation_reduction >= TWENTY_EPOCH_SATURATION_REDUCTION_MIN
+        saturation_comparison_mode = "ratio"
+
+    control_scenes = control_final.get("per_scene", {})
+    candidate_scenes = candidate_final.get("per_scene", {})
+    if set(control_scenes) != set(SOURCE_SCENE_COUNTS["val"]) or set(candidate_scenes) != set(control_scenes):
+        raise ValueError("Stage C matched comparison scene set drift")
+    scene_comparisons = {}
+    for scene, expected_count in SOURCE_SCENE_COUNTS["val"].items():
+        control_scene = control_scenes[scene]
+        candidate_scene = candidate_scenes[scene]
+        if int(control_scene["image_count"]) != expected_count or int(candidate_scene["image_count"]) != expected_count:
+            raise ValueError(f"Stage C matched comparison scene count drift: {scene}")
+        control_epe = float(control_scene["epe_m"])
+        candidate_epe = float(candidate_scene["epe_m"])
+        control_rmse = float(control_scene["rmse_m"])
+        candidate_rmse = float(candidate_scene["rmse_m"])
+        if min(control_epe, candidate_epe, control_rmse, candidate_rmse) < 0 or not all(
+            math.isfinite(value) for value in (control_epe, candidate_epe, control_rmse, candidate_rmse)
+        ):
+            raise ValueError(f"Stage C matched comparison has invalid scene metrics: {scene}")
+        scene_comparisons[scene] = {
+            "image_count": expected_count,
+            "control_epe_m": control_epe,
+            "candidate_epe_m": candidate_epe,
+            "epe_strictly_improved": candidate_epe < control_epe,
+            "epe_improvement": 1.0 - candidate_epe / control_epe if control_epe > 0 else None,
+            "control_rmse_m": control_rmse,
+            "candidate_rmse_m": candidate_rmse,
+            "rmse_ratio": candidate_rmse / control_rmse if control_rmse > 0 else None,
+            "rmse_regression_le_10pct": candidate_rmse <= control_rmse * (
+                1.0 + TWENTY_EPOCH_SCENE_RMSE_REGRESSION_MAX
+            ),
+        }
+    checks = {
+        "control_eligibility_passed": bool(control_gate["eligibility_passed"]),
+        "candidate_eligibility_passed": bool(candidate_gate["eligibility_passed"]),
+        "true_head_saturation_reduction_ge_90pct": saturation_passed,
+        "both_scene_epe_strictly_improve": all(
+            report["epe_strictly_improved"] for report in scene_comparisons.values()
+        ),
+        "no_scene_rmse_regression_gt_10pct": all(
+            report["rmse_regression_le_10pct"] for report in scene_comparisons.values()
+        ),
+    }
+    passed = all(checks.values())
+    control_eligible = bool(control_gate["eligibility_passed"])
+    if not control_eligible:
+        selected_candidate = None
+        next_lane = None
+        stop_reason = "matched control is ineligible; stop and investigate before another single-variable lane"
+    elif passed:
+        selected_candidate = "clamp-ste"
+        next_lane = None
+        stop_reason = None
+    else:
+        selected_candidate = None
+        next_lane = "metric-loss"
+        stop_reason = None
+    return {
+        "schema_version": 1,
+        "protocol": "matched final-epoch19 raw/native/identity comparison",
+        "control_lane": "control",
+        "candidate_lane": "clamp-ste",
+        "passed": passed,
+        "checks": checks,
+        "thresholds": {
+            "candidate_epe_max_m": TWENTY_EPOCH_EPE_MAX_M,
+            "candidate_rmse_max_m": TWENTY_EPOCH_RMSE_MAX_M,
+            "saturation_reduction_min": TWENTY_EPOCH_SATURATION_REDUCTION_MIN,
+            "scene_rmse_regression_max": TWENTY_EPOCH_SCENE_RMSE_REGRESSION_MAX,
+            "scene_epe_rule": "candidate must be strictly lower than matched control in both scenes",
+        },
+        "saturation": {
+            "denominator": control_total,
+            "control_ge_5_count": control_saturated,
+            "candidate_ge_5_count": candidate_saturated,
+            "reduction": saturation_reduction,
+            "comparison_mode": saturation_comparison_mode,
+        },
+        "aggregate": {
+            "control_epe_m": control_final["epe_m"],
+            "candidate_epe_m": candidate_final["epe_m"],
+            "control_rmse_m": control_final["rmse_m"],
+            "candidate_rmse_m": candidate_final["rmse_m"],
+        },
+        "per_scene": scene_comparisons,
+        "selected_candidate": selected_candidate,
+        "next_lane": next_lane,
+        "stop_reason": stop_reason,
+        "matched_fingerprint": control_fingerprint,
+    }
+
+
+def write_twenty_epoch_comparison(
+    control_manifest_path: str | Path,
+    control_curve_path: str | Path,
+    candidate_manifest_path: str | Path,
+    candidate_curve_path: str | Path,
+    output_path: str | Path,
+) -> dict[str, Any]:
+    """Write one fresh, hashed matched-lane decision artifact."""
+    inputs = {
+        "control_manifest": Path(control_manifest_path).resolve(strict=True),
+        "control_curve": Path(control_curve_path).resolve(strict=True),
+        "candidate_manifest": Path(candidate_manifest_path).resolve(strict=True),
+        "candidate_curve": Path(candidate_curve_path).resolve(strict=True),
+    }
+    destination = Path(output_path).resolve()
+    if destination.exists():
+        raise FileExistsError(f"Stage C comparison output already exists: {destination}")
+    payloads = {
+        name: json.loads(path.read_text(encoding="utf-8")) for name, path in inputs.items()
+    }
+    for prefix in ("control", "candidate"):
+        expected_curve_sha = payloads[f"{prefix}_manifest"].get("artifacts", {}).get(
+            "raw_metric_curve_json_sha256"
+        )
+        actual_curve_sha = sha256_file(inputs[f"{prefix}_curve"])
+        if expected_curve_sha != actual_curve_sha:
+            raise ValueError(
+                f"Stage C {prefix} curve file SHA mismatch: "
+                f"expected={expected_curve_sha}, actual={actual_curve_sha}"
+            )
+    trusted_source_identity = source_code_identity(
+        str(payloads["control_manifest"].get("source_code", {}).get("commit"))
+    )
+    report = compare_twenty_epoch_lanes(
+        payloads["control_manifest"],
+        payloads["control_curve"],
+        payloads["candidate_manifest"],
+        payloads["candidate_curve"],
+        trusted_source_identity=trusted_source_identity,
+    )
+    report["created_at"] = _utc_now()
+    report["inputs"] = {
+        name: {"path": str(path), "sha256": sha256_file(path)} for name, path in inputs.items()
+    }
+    destination.parent.mkdir(parents=True, exist_ok=True)
+    _write_json(destination, report)
+    return report
+
+
 def run_stage_c(
     config: RunConfig,
     *,
@@ -746,6 +1463,8 @@ def run_stage_c(
     destination = config.output_dir.resolve()
     if config.lane not in STAGE_C_LANES:
         raise ValueError(f"unsupported Stage C lane: {config.lane}")
+    if config.epochs not in STAGE_C_EPOCH_CHOICES:
+        raise ValueError(f"Stage C epochs must be one of {STAGE_C_EPOCH_CHOICES}, got {config.epochs}")
     source_identity = source_code_identity(config.source_commit)
     if not model_path.is_file() or model_path.suffix.lower() != ".pt":
         raise FileNotFoundError(f"missing official Stage C checkpoint: {model_path}")
@@ -761,7 +1480,7 @@ def run_stage_c(
         "status": "running",
         "created_at": _utc_now(),
         "lane": config.lane,
-        "phase": "five-epoch-early-gate",
+        "phase": "five-epoch-early-gate" if config.epochs == 5 else "twenty-epoch-extension",
         "source_code": source_identity,
         "source_checkpoint": {"path": str(model_path), "sha256": OFFICIAL_PT_SHA256},
         "environment": environment_reader(),
@@ -778,12 +1497,12 @@ def run_stage_c(
             "train_rows": SOURCE_COUNTS["train"],
             "val_rows": SOURCE_COUNTS["val"],
             "test_split_opened": False,
-            "epochs": STAGE_C_EPOCHS,
+            "epochs": config.epochs,
             "batch": STAGE_C_BATCH,
             "nbs": STAGE_C_NBS,
             "accumulate": 1,
             "updates_per_epoch": math.ceil(SOURCE_COUNTS["train"] / STAGE_C_BATCH),
-            "optimizer_updates": STAGE_C_EPOCHS * math.ceil(SOURCE_COUNTS["train"] / STAGE_C_BATCH),
+            "optimizer_updates": config.epochs * math.ceil(SOURCE_COUNTS["train"] / STAGE_C_BATCH),
             "automatic_calibration": False,
             "oom_auto_batch": False,
             "nan_recovery": False,
@@ -829,7 +1548,7 @@ def run_stage_c(
         updates_per_epoch = math.ceil(SOURCE_COUNTS["train"] / STAGE_C_BATCH)
         checkpoints = [
             _verify_epoch_checkpoint(train_dir / "weights" / f"epoch{epoch}.pt", epoch, updates_per_epoch)
-            for epoch in range(STAGE_C_EPOCHS)
+            for epoch in range(config.epochs)
         ]
         manifest["training_completed_at"] = _utc_now()
         manifest["trainer"] = {
@@ -846,7 +1565,7 @@ def run_stage_c(
         diagnostics_root = destination / "diagnostics"
         diagnostics_root.mkdir()
         rows = []
-        for epoch in range(STAGE_C_EPOCHS):
+        for epoch in range(config.epochs):
             checkpoint = train_dir / "weights" / f"epoch{epoch}.pt"
             report = diagnostics_runner(
                 checkpoint,
@@ -869,7 +1588,13 @@ def run_stage_c(
         curve_json = destination / "raw_metric_curve.json"
         _write_json(
             curve_json,
-            {"schema_version": 1, "protocol": "Stage A raw/native/identity", "lane": config.lane, "rows": rows},
+            {
+                "schema_version": 1,
+                "protocol": "Stage A raw/native/identity",
+                "lane": config.lane,
+                "epochs": config.epochs,
+                "rows": rows,
+            },
         )
         curve_csv = destination / "raw_metric_curve.csv"
         csv_rows = [{**row, "per_scene": json.dumps(row["per_scene"], sort_keys=True)} for row in rows]
@@ -877,21 +1602,22 @@ def run_stage_c(
             writer = csv.DictWriter(handle, fieldnames=list(csv_rows[0]))
             writer.writeheader()
             writer.writerows(csv_rows)
-        gate = evaluate_five_epoch_gate(rows)
-        gate_path = destination / "gate5.json"
+        gate = evaluate_five_epoch_gate(rows) if config.epochs == 5 else evaluate_twenty_epoch_gate(rows)
+        gate_key = "gate5" if config.epochs == 5 else "gate20_eligibility"
+        gate_path = destination / ("gate5.json" if config.epochs == 5 else "gate20-eligibility.json")
         _write_json(gate_path, gate)
         manifest.update(
             {
                 "status": "completed",
                 "completed_at": _utc_now(),
-                "gate5": gate,
+                gate_key: gate,
                 "artifacts": {
                     "raw_metric_curve_json": str(curve_json),
                     "raw_metric_curve_json_sha256": sha256_file(curve_json),
                     "raw_metric_curve_csv": str(curve_csv),
                     "raw_metric_curve_csv_sha256": sha256_file(curve_csv),
-                    "gate5_json": str(gate_path),
-                    "gate5_json_sha256": sha256_file(gate_path),
+                    f"{gate_key}_json": str(gate_path),
+                    f"{gate_key}_json_sha256": sha256_file(gate_path),
                 },
             }
         )
@@ -911,13 +1637,20 @@ def run_stage_c(
 
 def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
-        description="Run one frozen five-epoch native YOLO26-Depth Stage-C control or clamp-gradient lane."
+        description="Run one frozen native YOLO26-Depth Stage-C control or clamp-gradient lane."
     )
     parser.add_argument("--model", type=Path, required=True, help="Official yolo26n-depth.pt.")
     parser.add_argument("--data", type=Path, required=True, help="Frozen front-only DiscoverMonoDepth YAML.")
     parser.add_argument("--output-dir", type=Path, required=True, help="Fresh task-owned run directory.")
     parser.add_argument("--device", required=True, help="One explicit Ultralytics device such as 0.")
     parser.add_argument("--lane", choices=STAGE_C_LANES, required=True)
+    parser.add_argument(
+        "--epochs",
+        type=int,
+        choices=STAGE_C_EPOCH_CHOICES,
+        default=STAGE_C_EPOCHS,
+        help="Run the frozen 5-epoch early gate or the matched 20-epoch extension.",
+    )
     parser.add_argument("--source-commit", required=True, help="Full immutable local Git commit for this source copy.")
     return parser
 
@@ -932,10 +1665,14 @@ def main(argv: list[str] | None = None) -> None:
             device=args.device,
             lane=args.lane,
             source_commit=args.source_commit,
+            epochs=args.epochs,
         )
     )
     print(json.dumps(_jsonable(result), indent=2, sort_keys=True))
-    if not result.get("gate5", {}).get("passed", False):
+    gate_key = "gate5" if args.epochs == 5 else "gate20_eligibility"
+    gate = result.get(gate_key, {})
+    run_passed = gate.get("passed", False) if args.epochs == 5 else gate.get("eligibility_passed", False)
+    if not run_passed:
         raise SystemExit(2)
 
 
