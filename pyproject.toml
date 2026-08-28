@@ -25,6 +25,8 @@ dev = ["pytest>=8.0"]
 tinymonodepth-download-weights = "tinymonodepth.weights:main"
 tinymonodepth-train-depth = "tinymonodepth.training:main"
 tinymonodepth-evaluate-depth = "tinymonodepth.evaluation:main"
+tinymonodepth-evaluate-diagnostics = "tinymonodepth.diagnostics:main"
+tinymonodepth-run-stage-a = "tinymonodepth.stage_a:main"
 tinymonodepth-inspect-checkpoint = "tinymonodepth.checkpoint:main"
 tinymonodepth-export-onnx = "tinymonodepth.export_onnx:main"
 tinymonodepth-verify-onnx = "tinymonodepth.verify_onnx:main"
