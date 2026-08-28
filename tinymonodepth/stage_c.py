@@ -16,6 +16,7 @@ from contextlib import contextmanager
 from copy import copy
 from dataclasses import dataclass
 from datetime import datetime, timezone
+from functools import partial
 from pathlib import Path
 from typing import Any, Callable, Iterator, Mapping, Sequence
 
@@ -54,6 +55,12 @@ STAGE_C_LANES = ("control", "clamp-ste", "metric-loss", "range-penalty")
 STAGE_C_STE_LANES = frozenset({"clamp-ste", "metric-loss", "range-penalty"})
 STAGE_C_METRIC_LANES = frozenset({"metric-loss", "range-penalty"})
 STAGE_C_HEAD_HW = (NATIVE_HW[0] // 4, NATIVE_HW[1] // 4)
+STAGE_C_PRIVATE_OVERRIDE_KEYS = (
+    "_stage_c_cache_dir",
+    "_stage_c_membership",
+    "_stage_c_lane",
+    "_stage_c_epochs",
+)
 
 SOURCE_DATA_YAML_SHA256 = "e57efef42c12b68bce6f30c8cdf20198607575f9bbd7c9f574993fcdf0bad6a8"
 SOURCE_TRAIN_LIST_SHA256 = "ab6d766b9e5a5a9a28baeb611efecab5da8e4d34fe50887021f33bce83a6e7ab"
@@ -802,8 +809,30 @@ def _audit_checkpoint_serialization_state(
 class StageCTrainer(DepthTrainer):
     """Frozen native trainer with exact update and recovery fail-closed checks."""
 
-    def __init__(self, cfg=DEFAULT_CFG, overrides: dict[str, Any] | None = None, _callbacks=None) -> None:
+    def __init__(
+        self,
+        cfg=DEFAULT_CFG,
+        overrides: dict[str, Any] | None = None,
+        _callbacks=None,
+        *,
+        _stage_c_cache_dir: str | Path | None = None,
+        _stage_c_membership: Mapping[str, str] | None = None,
+        _stage_c_lane: str | None = None,
+        _stage_c_epochs: int | None = None,
+    ) -> None:
         custom = dict(overrides or {})
+        injected = {
+            "_stage_c_cache_dir": _stage_c_cache_dir,
+            "_stage_c_membership": _stage_c_membership,
+            "_stage_c_lane": _stage_c_lane,
+            "_stage_c_epochs": _stage_c_epochs,
+        }
+        for key, value in injected.items():
+            if value is None:
+                continue
+            if key in custom and custom[key] != value:
+                raise ValueError(f"Stage C private override collision for {key}")
+            custom[key] = value
         try:
             self.stage_c_cache_dir = Path(custom.pop("_stage_c_cache_dir")).resolve()
             self.expected_membership = dict(custom.pop("_stage_c_membership"))
@@ -1080,6 +1109,25 @@ def training_overrides(config: RunConfig, source_audit: Mapping[str, Any]) -> di
         "_stage_c_lane": config.lane,
         "_stage_c_epochs": config.epochs,
     }
+
+
+def _bind_stage_c_trainer(overrides: Mapping[str, Any]) -> tuple[Callable[..., StageCTrainer], dict[str, Any]]:
+    """Keep repository-private metadata out of Ultralytics' public train config.
+
+    ``YOLO.train`` validates every keyword against ``DEFAULT_CFG`` before it
+    constructs the trainer.  Stage-C's cache/membership/lane/epoch values are
+    intentionally private to :class:`StageCTrainer`, so bind them on the
+    trainer factory and pass only public Ultralytics arguments through
+    ``YOLO.train``.
+    """
+    public = dict(overrides)
+    private: dict[str, Any] = {}
+    for key in STAGE_C_PRIVATE_OVERRIDE_KEYS:
+        if key not in public:
+            raise ValueError(f"Stage C training overrides missing private key {key}")
+        private[key] = public.pop(key)
+    trainer_factory = partial(StageCTrainer, **private)
+    return trainer_factory, public
 
 
 def _environment() -> dict[str, Any]:
@@ -2968,7 +3016,8 @@ def run_stage_c(
         with depth_forward_lane(config.lane) as lane_contract:
             manifest["lane_contract"] = lane_contract
             _write_json(manifest_path, manifest)
-            model.train(trainer=StageCTrainer, **overrides)
+            trainer_factory, public_overrides = _bind_stage_c_trainer(overrides)
+            model.train(trainer=trainer_factory, **public_overrides)
         trainer = getattr(model, "trainer", None)
         if not isinstance(trainer, StageCTrainer):
             raise RuntimeError(f"YOLO did not retain StageCTrainer: {type(trainer).__name__}")

@@ -13,6 +13,8 @@ import torch
 import torch.nn.functional as F
 
 from ultralytics.nn.modules.head import Depth
+from ultralytics.cfg import get_cfg
+from ultralytics.utils import DEFAULT_CFG
 from ultralytics.utils.loss import DepthLoss26
 
 from tinymonodepth.stage_c import (
@@ -46,6 +48,7 @@ from tinymonodepth.stage_c import (
     _assert_finite_training_state,
     _audit_checkpoint_serialization_state,
     _audit_results_csv,
+    _bind_stage_c_trainer,
     _load_verified_official_depth_model,
     _verify_clean_checkpoint_load,
     build_parser,
@@ -1290,6 +1293,46 @@ def test_training_overrides_freeze_native_five_epoch_contract(tmp_path: Path):
         "train": "train-membership",
         "val": "val-membership",
     }
+
+
+def test_stage_c_trainer_binding_keeps_private_metadata_out_of_yolo_train_config(tmp_path: Path):
+    config = RunConfig(
+        model=tmp_path / "model.pt",
+        data=tmp_path / "data.yaml",
+        output_dir=tmp_path / "run",
+        device="0",
+        lane="control",
+        source_commit="a" * 40,
+    )
+    overrides = training_overrides(config, _source_audit())
+    trainer_factory, public = _bind_stage_c_trainer(overrides)
+    assert not any(key.startswith("_") for key in public)
+    # This is the same public argument validation Model.train performs before
+    # constructing a trainer; private Stage-C metadata must never reach it.
+    args = get_cfg(DEFAULT_CFG, public)
+    assert args.epochs == STAGE_C_EPOCHS
+    assert args.batch == STAGE_C_BATCH
+    assert trainer_factory.keywords == {
+        "_stage_c_cache_dir": str((tmp_path / "run" / "cache").resolve()),
+        "_stage_c_membership": {"train": "train-membership", "val": "val-membership"},
+        "_stage_c_lane": "control",
+        "_stage_c_epochs": STAGE_C_EPOCHS,
+    }
+
+
+def test_stage_c_trainer_binding_rejects_missing_private_metadata(tmp_path: Path):
+    config = RunConfig(
+        model=tmp_path / "model.pt",
+        data=tmp_path / "data.yaml",
+        output_dir=tmp_path / "run",
+        device="0",
+        lane="control",
+        source_commit="a" * 40,
+    )
+    overrides = training_overrides(config, _source_audit())
+    del overrides["_stage_c_lane"]
+    with pytest.raises(ValueError, match="missing private key _stage_c_lane"):
+        _bind_stage_c_trainer(overrides)
 
 
 def test_training_overrides_reject_multi_device(tmp_path: Path):
