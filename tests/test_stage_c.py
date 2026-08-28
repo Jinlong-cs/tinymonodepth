@@ -106,6 +106,7 @@ def _rows(epe: float, rmse: float, *, epochs: int = STAGE_C_EPOCHS) -> list[dict
                         "epe_m": epe,
                         "rmse_m": rmse,
                         "scale_ratio": 1.0,
+                        "pred_gt_8m_fraction": 0.0,
                         "true_head_ge_5_count": (
                             100
                             if scene == next(iter(SOURCE_SCENE_COUNTS["val"]))
@@ -2040,6 +2041,41 @@ def test_r7_manifest_requires_explicit_lineage_keys(
             reference["control5"][3],
             candidate_manifest,
             reference["clamp5"][3],
+            candidate_lane="clamp-ste",
+            epochs=5,
+        )
+
+
+@pytest.mark.parametrize(
+    ("path", "value"),
+    [
+        ("source_audit.schema_version", 1.0),
+        ("source_audit.train_val_overlap", False),
+        ("lane_contract.patched", 1),
+        ("forward_gradient_contract.ste_raw_redecode_equal", 1),
+        ("forward_gradient_contract.comparisons.train.torch_equal", 1),
+        ("training_contract.test_split_opened", 0),
+        ("step0.train_args.imgsz", 768.0),
+        ("trainer.pipeline_build_count", 1.0),
+        ("trainer.loader_audit.train.augment", 0),
+    ],
+)
+def test_r7_manifest_rejects_type_coercion_tamper(path: str, value: object):
+    """Schema proofs must reject bool/int/float substitutions with equal values."""
+    curve = _curve("clamp-ste", _rows(1.0, 1.0, epochs=5))
+    manifest = _manifest("clamp-ste", curve, epochs=5)
+    target = manifest
+    pieces = path.split(".")
+    for piece in pieces[:-1]:
+        target = target[piece]
+    target[pieces[-1]] = value
+    control_curve = _curve("control", _rows(1.0, 1.0, epochs=5))
+    with pytest.raises(ValueError):
+        compare_cumulative_candidate_lanes(
+            _manifest("control", control_curve),
+            control_curve,
+            manifest,
+            curve,
             candidate_lane="clamp-ste",
             epochs=5,
         )

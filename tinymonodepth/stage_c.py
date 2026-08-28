@@ -1332,27 +1332,36 @@ def _curve_row(epoch: int, updates: int, checkpoint: Path, report: Mapping[str, 
 def _validated_gate_rows(
     rows: Sequence[Mapping[str, Any]], expected_epoch_count: int
 ) -> dict[int, Mapping[str, Any]]:
-    by_epoch = {int(row["epoch"]): row for row in rows}
+    if not isinstance(rows, (list, tuple)):
+        raise ValueError("Stage C curve rows must be a JSON array")
+    by_epoch: dict[int, Mapping[str, Any]] = {}
+    for row in rows:
+        if not isinstance(row, Mapping) or not _is_exact_int(row.get("epoch"), row.get("epoch", -1)):
+            raise ValueError("Stage C curve epoch must be an integer")
+        epoch = row["epoch"]
+        if epoch in by_epoch:
+            raise ValueError(f"Stage C curve duplicate epoch: {epoch}")
+        by_epoch[epoch] = row
     expected_epochs = set(range(expected_epoch_count))
     if len(rows) != expected_epoch_count or set(by_epoch) != expected_epochs:
         raise ValueError(f"Stage C curve epoch set drift: {sorted(by_epoch)}")
     for epoch, row in by_epoch.items():
         for key in ("epe_m", "rmse_m", "scale_ratio", "coverage", "pred_gt_8m_fraction"):
-            value = float(row[key])
-            if not math.isfinite(value):
+            value = row.get(key)
+            if not _is_finite_json_number(value):
                 raise ValueError(f"Stage C epoch {epoch} has non-finite {key}")
-        if int(row["image_count"]) != SOURCE_COUNTS["val"]:
+        if not _is_exact_int(row.get("image_count"), SOURCE_COUNTS["val"]):
             raise ValueError(f"Stage C epoch {epoch} validation count drift")
-        if int(row["pixel_count"]) != SOURCE_VALID_PIXEL_COUNT:
+        if not _is_exact_int(row.get("pixel_count"), SOURCE_VALID_PIXEL_COUNT):
             raise ValueError(f"Stage C epoch {epoch} valid-pixel count drift")
-        head_total = int(row["true_head_total_count"])
-        head_finite = int(row["true_head_finite_count"])
-        head_ge_5 = int(row["true_head_ge_5_count"])
-        if head_total != SOURCE_TRUE_HEAD_TOTAL_COUNT:
+        head_total = row.get("true_head_total_count")
+        head_finite = row.get("true_head_finite_count")
+        head_ge_5 = row.get("true_head_ge_5_count")
+        if not _is_exact_int(head_total, SOURCE_TRUE_HEAD_TOTAL_COUNT):
             raise ValueError(f"Stage C epoch {epoch} true-head denominator drift")
-        if head_finite != head_total:
+        if not _is_exact_int(head_finite, SOURCE_TRUE_HEAD_TOTAL_COUNT):
             raise ValueError(f"Stage C epoch {epoch} true-head non-finite logits: {head_finite}/{head_total}")
-        if head_ge_5 < 0 or head_ge_5 > head_finite:
+        if type(head_ge_5) is not int or head_ge_5 < 0 or head_ge_5 > head_finite:
             raise ValueError(f"Stage C epoch {epoch} true-head saturation count drift")
         scenes = row.get("per_scene")
         if not isinstance(scenes, Mapping) or set(scenes) != set(SOURCE_SCENE_COUNTS["val"]):
@@ -1364,10 +1373,20 @@ def _validated_gate_rows(
             expected_total = image_count * STAGE_C_HEAD_HW[0] * STAGE_C_HEAD_HW[1]
             if not isinstance(scene_report, Mapping):
                 raise ValueError(f"Stage C epoch {epoch} true-head scene report drift: {scene}")
-            scene_total = int(scene_report.get("true_head_total_count", -1))
-            scene_finite = int(scene_report.get("true_head_finite_count", -1))
-            scene_ge_5 = int(scene_report.get("true_head_ge_5_count", -1))
-            if scene_total != expected_total or scene_finite != scene_total or not 0 <= scene_ge_5 <= scene_finite:
+            scene_total = scene_report.get("true_head_total_count")
+            scene_finite = scene_report.get("true_head_finite_count")
+            scene_ge_5 = scene_report.get("true_head_ge_5_count")
+            if (
+                not _is_exact_int(scene_report.get("image_count"), image_count)
+                or not _is_exact_int(scene_total, expected_total)
+                or not _is_exact_int(scene_finite, expected_total)
+                or type(scene_ge_5) is not int
+                or not 0 <= scene_ge_5 <= scene_finite
+                or not all(
+                    _is_finite_json_number(scene_report.get(key))
+                    for key in ("epe_m", "rmse_m", "scale_ratio", "pred_gt_8m_fraction")
+                )
+            ):
                 raise ValueError(f"Stage C epoch {epoch} true-head scene finite/count drift: {scene}")
             scene_total_sum += scene_total
             scene_finite_sum += scene_finite
@@ -1384,9 +1403,9 @@ def evaluate_five_epoch_gate(rows: Sequence[Mapping[str, Any]]) -> dict[str, Any
     checks = {
         "raw_epe_improvement_ge_10pct": epe_improvement >= FIVE_EPOCH_EPE_IMPROVEMENT_MIN,
         "raw_rmse_improvement_ge_30pct": rmse_improvement >= FIVE_EPOCH_RMSE_IMPROVEMENT_MIN,
-        "finite_positive_coverage_100pct": float(final["coverage"]) == 1.0,
-        "invalid_nonfinite_count_zero": int(final["invalid_nonfinite_count"]) == 0,
-        "invalid_nonpositive_count_zero": int(final["invalid_nonpositive_count"]) == 0,
+        "finite_positive_coverage_100pct": _is_exact_float(final["coverage"], 1.0),
+        "invalid_nonfinite_count_zero": _is_exact_int(final["invalid_nonfinite_count"], 0),
+        "invalid_nonpositive_count_zero": _is_exact_int(final["invalid_nonpositive_count"], 0),
     }
     return {
         "passed": all(checks.values()),
@@ -1411,17 +1430,17 @@ def evaluate_twenty_epoch_gate(rows: Sequence[Mapping[str, Any]]) -> dict[str, A
     expected_scenes = SOURCE_SCENE_COUNTS["val"]
     actual_scenes = final.get("per_scene", {})
     scene_counts = {
-        scene: int(report.get("image_count", -1))
+        scene: report.get("image_count")
         for scene, report in actual_scenes.items()
         if isinstance(report, Mapping)
     }
     checks = {
         "raw_epe_le_2p75m": float(final["epe_m"]) <= TWENTY_EPOCH_EPE_MAX_M,
         "raw_rmse_le_7p71m": float(final["rmse_m"]) <= TWENTY_EPOCH_RMSE_MAX_M,
-        "finite_positive_coverage_100pct": float(final["coverage"]) == 1.0,
-        "invalid_nonfinite_count_zero": int(final["invalid_nonfinite_count"]) == 0,
-        "invalid_nonpositive_count_zero": int(final["invalid_nonpositive_count"]) == 0,
-        "validation_scenes_complete": scene_counts == expected_scenes,
+        "finite_positive_coverage_100pct": _is_exact_float(final["coverage"], 1.0),
+        "invalid_nonfinite_count_zero": _is_exact_int(final["invalid_nonfinite_count"], 0),
+        "invalid_nonpositive_count_zero": _is_exact_int(final["invalid_nonpositive_count"], 0),
+        "validation_scenes_complete": _strict_json_equal(scene_counts, expected_scenes),
     }
     eligibility_passed = all(checks.values())
     return {
@@ -1452,6 +1471,25 @@ def _is_exact_int(value: Any, expected: int) -> bool:
     return type(value) is int and value == expected
 
 
+def _is_exact_bool(value: Any, expected: bool) -> bool:
+    """Return true only for a JSON boolean, not an integer coercion."""
+    return type(value) is bool and value is expected
+
+
+def _is_exact_float(value: Any, expected: float) -> bool:
+    """Return true only for a JSON floating-point value."""
+    return type(value) is float and value == expected
+
+
+def _is_json_number(value: Any) -> bool:
+    """Return true for JSON numbers while excluding Python's bool subtype."""
+    return type(value) in (int, float)
+
+
+def _is_finite_json_number(value: Any) -> bool:
+    return _is_json_number(value) and math.isfinite(float(value))
+
+
 def _validate_source_identity(
     manifest: Mapping[str, Any], expected_lane: str, trusted_source_identity: Mapping[str, Any]
 ) -> None:
@@ -1469,7 +1507,7 @@ def _validate_source_identity(
         raise ValueError(f"Stage C {expected_lane} source file identity set drift")
     if any(not _is_sha256(files[path]) for path in SOURCE_IDENTITY_PATHS):
         raise ValueError(f"Stage C {expected_lane} source file SHA drift")
-    if dict(source) != dict(trusted_source_identity):
+    if not _strict_json_equal(source, trusted_source_identity):
         raise ValueError(f"Stage C {expected_lane} source identity is not trusted by the current checkout")
 
 
@@ -1488,14 +1526,17 @@ def _validate_environment(manifest: Mapping[str, Any], expected_lane: str) -> No
     if not isinstance(environment, Mapping) or set(environment) != expected_keys:
         raise ValueError(f"Stage C {expected_lane} environment field set drift")
     if (
-        not str(environment["python"]).startswith("3.12.3 ")
-        or not str(environment["executable"]).endswith("/.venv/bin/python")
-        or not str(environment["platform"]).startswith("Linux-")
-        or environment["torch"] != "2.13.0+cu130"
-        or environment["torch_cuda"] != "13.0"
-        or environment["cuda_available"] is not True
-        or environment["cuda_devices"] != ["NVIDIA GeForce RTX 5090 D v2"]
-        or environment["ultralytics"] != "8.4.130"
+        not isinstance(environment.get("python"), str)
+        or not environment["python"].startswith("3.12.3 ")
+        or not isinstance(environment.get("executable"), str)
+        or not environment["executable"].endswith("/.venv/bin/python")
+        or not isinstance(environment.get("platform"), str)
+        or not environment["platform"].startswith("Linux-")
+        or not _strict_json_equal(environment.get("torch"), "2.13.0+cu130")
+        or not _strict_json_equal(environment.get("torch_cuda"), "13.0")
+        or not _is_exact_bool(environment.get("cuda_available"), True)
+        or not _strict_json_equal(environment.get("cuda_devices"), ["NVIDIA GeForce RTX 5090 D v2"])
+        or not _strict_json_equal(environment.get("ultralytics"), "8.4.130")
     ):
         raise ValueError(f"Stage C {expected_lane} frozen environment drift")
 
@@ -1503,11 +1544,11 @@ def _validate_environment(manifest: Mapping[str, Any], expected_lane: str) -> No
 def _validate_source_audit(manifest: Mapping[str, Any], expected_lane: str) -> None:
     source_audit = manifest.get("source_audit", {})
     if (
-        source_audit.get("schema_version") != 1
-        or source_audit.get("data_yaml_sha256") != SOURCE_DATA_YAML_SHA256
-        or source_audit.get("dataset_identity_sha256") != SOURCE_DATASET_IDENTITY_SHA256
-        or source_audit.get("test_split_opened") is not False
-        or int(source_audit.get("train_val_overlap", -1)) != 0
+        not _is_exact_int(source_audit.get("schema_version"), 1)
+        or not _strict_json_equal(source_audit.get("data_yaml_sha256"), SOURCE_DATA_YAML_SHA256)
+        or not _strict_json_equal(source_audit.get("dataset_identity_sha256"), SOURCE_DATASET_IDENTITY_SHA256)
+        or not _is_exact_bool(source_audit.get("test_split_opened"), False)
+        or not _is_exact_int(source_audit.get("train_val_overlap"), 0)
         or not isinstance(source_audit.get("data_yaml"), str)
     ):
         raise ValueError(f"Stage C {expected_lane} source audit drift")
@@ -1523,10 +1564,10 @@ def _validate_source_audit(manifest: Mapping[str, Any], expected_lane: str) -> N
         report = splits[split]
         if (
             not isinstance(report, Mapping)
-            or int(report.get("count", -1)) != SOURCE_COUNTS[split]
-            or report.get("list_sha256") != expected_list_sha[split]
-            or report.get("membership_sha256") != expected_membership_sha[split]
-            or report.get("scene_counts") != SOURCE_SCENE_COUNTS[split]
+            or not _is_exact_int(report.get("count"), SOURCE_COUNTS[split])
+            or not _strict_json_equal(report.get("list_sha256"), expected_list_sha[split])
+            or not _strict_json_equal(report.get("membership_sha256"), expected_membership_sha[split])
+            or not _strict_json_equal(report.get("scene_counts"), SOURCE_SCENE_COUNTS[split])
             or not isinstance(report.get("list"), str)
         ):
             raise ValueError(f"Stage C {expected_lane} {split} split identity drift")
@@ -1547,24 +1588,26 @@ def _validate_effective_overrides(manifest: Mapping[str, Any], expected_lane: st
     }
     if not isinstance(overrides, Mapping) or set(overrides) != set(static) | dynamic_keys:
         raise ValueError(f"Stage C {expected_lane} effective override field set drift")
-    if {key: overrides.get(key) for key in static} != static:
+    if not _strict_json_equal({key: overrides.get(key) for key in static}, static):
         raise ValueError(f"Stage C {expected_lane} frozen optimization override drift")
     source_audit = manifest["source_audit"]
     project = overrides.get("project")
     cache_dir = overrides.get("_stage_c_cache_dir")
     if (
-        overrides.get("data") != source_audit.get("data_yaml")
-        or overrides.get("device") != "0"
-        or overrides.get("name") != "train"
+        not _strict_json_equal(overrides.get("data"), source_audit.get("data_yaml"))
+        or not _strict_json_equal(overrides.get("device"), "0")
+        or not _strict_json_equal(overrides.get("name"), "train")
         or not isinstance(project, str)
         or not project
         or not isinstance(cache_dir, str)
-        or str(Path(cache_dir).parent) != str(Path(project))
-        or Path(cache_dir).name != "cache"
-        or overrides.get("_stage_c_membership")
-        != {"train": SOURCE_TRAIN_MEMBERSHIP_SHA256, "val": SOURCE_VAL_MEMBERSHIP_SHA256}
-        or overrides.get("_stage_c_lane") != expected_lane
-        or overrides.get("_stage_c_epochs") != epochs
+        or not _strict_json_equal(str(Path(cache_dir).parent), str(Path(project)))
+        or not _strict_json_equal(Path(cache_dir).name, "cache")
+        or not _strict_json_equal(
+            overrides.get("_stage_c_membership"),
+            {"train": SOURCE_TRAIN_MEMBERSHIP_SHA256, "val": SOURCE_VAL_MEMBERSHIP_SHA256},
+        )
+        or not _strict_json_equal(overrides.get("_stage_c_lane"), expected_lane)
+        or not _is_exact_int(overrides.get("_stage_c_epochs"), epochs)
     ):
         raise ValueError(f"Stage C {expected_lane} dynamic override drift")
 
@@ -1579,7 +1622,7 @@ def _validate_forward_contracts(manifest: Mapping[str, Any], expected_lane: str)
         "backward_semantics": "identity through clamp" if patched else "official hard-clamp gradient",
         "training_outputs": ["depth", "raw_log_depth"] if patched else ["depth"],
     }
-    if manifest.get("lane_contract") != expected_lane_contract:
+    if not _strict_json_equal(manifest.get("lane_contract"), expected_lane_contract):
         raise ValueError(f"Stage C {expected_lane} lane execution contract drift")
     forward = manifest.get("forward_gradient_contract", {})
     expected_probe = {
@@ -1590,19 +1633,19 @@ def _validate_forward_contracts(manifest: Mapping[str, Any], expected_lane: str)
         "ste_training_outputs": ["depth", "raw_log_depth"],
         "ste_raw_redecode_equal": True,
     }
-    if {key: forward.get(key) for key in expected_probe} != expected_probe:
+    if not _strict_json_equal({key: forward.get(key) for key in expected_probe}, expected_probe):
         raise ValueError(f"Stage C {expected_lane} gradient proof drift")
     comparisons = forward.get("comparisons")
     if not isinstance(comparisons, Mapping) or set(comparisons) != {"train", "eval"}:
         raise ValueError(f"Stage C {expected_lane} forward comparison set drift")
     expected_comparison = {"torch_equal": True, "max_abs_diff": 0.0, "shape": [1, 1, 88, 160]}
-    if any(comparisons[mode] != expected_comparison for mode in ("train", "eval")):
+    if any(not _strict_json_equal(comparisons[mode], expected_comparison) for mode in ("train", "eval")):
         raise ValueError(f"Stage C {expected_lane} forward equality proof drift")
 
 
 def _validate_loss_contract(manifest: Mapping[str, Any], expected_lane: str) -> None:
     expected = verify_loss_contract(expected_lane)
-    if manifest.get("loss_contract") != expected:
+    if not _strict_json_equal(manifest.get("loss_contract"), expected):
         raise ValueError(f"Stage C {expected_lane} loss contract/probe drift")
 
 
@@ -1699,7 +1742,7 @@ def _validate_run_manifest(
     # state as the C3 diagnostic-only route.
     if "reference_only" not in manifest or not isinstance(manifest.get("reference_only"), bool):
         raise ValueError(f"Stage C {expected_lane} reference-only marker drift")
-    reference_only = bool(manifest["reference_only"])
+    reference_only = manifest["reference_only"]
 
     prerequisite_keys = {
         "path",
@@ -1718,11 +1761,11 @@ def _validate_run_manifest(
             or set(prerequisite) != prerequisite_keys
             or not isinstance(prerequisite.get("path"), str)
             or not _is_sha256(prerequisite.get("sha256"))
-            or prerequisite.get("candidate_lane") != expected_lane
-            or prerequisite.get("predecessor_lane") != STAGE_C_PREDECESSOR[expected_lane]
-            or prerequisite.get("source_commit") != manifest["source_code"]["commit"]
-            or prerequisite.get("passed") is not True
-            or prerequisite.get("advance_to_20_epochs") is not True
+            or not _strict_json_equal(prerequisite.get("candidate_lane"), expected_lane)
+            or not _strict_json_equal(prerequisite.get("predecessor_lane"), STAGE_C_PREDECESSOR[expected_lane])
+            or not _strict_json_equal(prerequisite.get("source_commit"), manifest["source_code"]["commit"])
+            or not _is_exact_bool(prerequisite.get("passed"), True)
+            or not _is_exact_bool(prerequisite.get("advance_to_20_epochs"), True)
         ):
             raise ValueError(f"Stage C {expected_lane} 5-epoch prerequisite drift")
         verified_prerequisite = verify_five_epoch_prerequisite(
@@ -1762,16 +1805,16 @@ def _validate_run_manifest(
             }
             or not isinstance(reference_prerequisite.get("path"), str)
             or not _is_sha256(reference_prerequisite.get("sha256"))
-            or reference_prerequisite.get("candidate_lane") != "clamp-ste"
-            or reference_prerequisite.get("predecessor_lane") != "control"
-            or reference_prerequisite.get("source_commit") != manifest["source_code"]["commit"]
-            or reference_prerequisite.get("passed") is not False
+            or not _strict_json_equal(reference_prerequisite.get("candidate_lane"), "clamp-ste")
+            or not _strict_json_equal(reference_prerequisite.get("predecessor_lane"), "control")
+            or not _strict_json_equal(reference_prerequisite.get("source_commit"), manifest["source_code"]["commit"])
+            or not _is_exact_bool(reference_prerequisite.get("passed"), False)
             or reference_prerequisite.get("selected_candidate") is not None
-            or reference_prerequisite.get("reference_extension_authorized") is not True
-            or reference_prerequisite.get("candidate_absolute_eligibility") is not True
-            or reference_prerequisite.get("next_lane") != "clamp-ste"
+            or not _is_exact_bool(reference_prerequisite.get("reference_extension_authorized"), True)
+            or not _is_exact_bool(reference_prerequisite.get("candidate_absolute_eligibility"), True)
+            or not _strict_json_equal(reference_prerequisite.get("next_lane"), "clamp-ste")
             or not _is_exact_int(reference_prerequisite.get("next_epochs"), 20)
-            or reference_prerequisite.get("transition_kind") != "reference-extension"
+            or not _strict_json_equal(reference_prerequisite.get("transition_kind"), "reference-extension")
         ):
             raise ValueError("Stage C clamp-ste reference prerequisite drift")
         verified_reference_prerequisite = verify_reference_prerequisite(
@@ -1817,7 +1860,7 @@ def _validate_run_manifest(
         )
         if not _strict_json_equal(predecessor, verified_predecessor):
             raise ValueError(f"Stage C {expected_lane} predecessor decision content drift")
-        if epochs == 20 and verified_predecessor.get("diagnostic_only") is True:
+        if epochs == 20 and _is_exact_bool(verified_predecessor.get("diagnostic_only"), True):
             raise ValueError(f"Stage C {expected_lane} 20-epoch run cannot use diagnostic-only predecessor")
     elif predecessor is not None:
         raise ValueError(f"Stage C {expected_lane} has an unexpected predecessor decision")
@@ -1858,11 +1901,11 @@ def _validate_run_manifest(
         "oom_auto_batch": False,
         "nan_recovery": False,
     }
-    if training != expected_training:
+    if not _strict_json_equal(training, expected_training):
         raise ValueError(f"Stage C {expected_lane} {epochs}-epoch training contract drift")
     source_checkpoint = manifest.get("source_checkpoint", {})
     if (
-        source_checkpoint.get("sha256") != OFFICIAL_PT_SHA256
+        not _strict_json_equal(source_checkpoint.get("sha256"), OFFICIAL_PT_SHA256)
         or not isinstance(source_checkpoint.get("path"), str)
         or Path(source_checkpoint["path"]).name != "yolo26n-depth.pt"
     ):
@@ -1874,7 +1917,7 @@ def _validate_run_manifest(
         "source": {"cal_a": 1.0, "cal_b": -0.19384765625},
         "training": {"cal_a": 1.0, "cal_b": 0.0},
     }
-    if calibration_reset != expected_calibration_reset:
+    if not _strict_json_equal(calibration_reset, expected_calibration_reset):
         raise ValueError(f"Stage C {expected_lane} calibration reset proof drift")
 
     step0 = manifest.get("step0", {})
@@ -1888,29 +1931,30 @@ def _validate_run_manifest(
         "ema_present": False,
     }
     if (
-        {key: step0.get(key) for key in expected_step0} != expected_step0
+        not _strict_json_equal({key: step0.get(key) for key in expected_step0}, expected_step0)
         or not _is_sha256(step0.get("sha256"))
         or not isinstance(step0.get("path"), str)
-        or int(step0.get("size_bytes", 0)) <= 0
-        or step0.get("ultralytics_version") != "8.4.56"
+        or type(step0.get("size_bytes")) is not int
+        or step0.get("size_bytes") <= 0
+        or not _strict_json_equal(step0.get("ultralytics_version"), "8.4.56")
     ):
         raise ValueError(f"Stage C {expected_lane} step0 semantics drift")
     step0_args = step0.get("train_args", {})
     if (
-        step0_args.get("model") != source_checkpoint.get("path")
-        or step0_args.get("task") != "depth"
-        or step0_args.get("imgsz") != 768
-        or step0_args.get("single_cls") is not False
+        not _strict_json_equal(step0_args.get("model"), source_checkpoint.get("path"))
+        or not _strict_json_equal(step0_args.get("task"), "depth")
+        or not _is_exact_int(step0_args.get("imgsz"), 768)
+        or not _is_exact_bool(step0_args.get("single_cls"), False)
         or not isinstance(step0_args.get("data"), str)
     ):
         raise ValueError(f"Stage C {expected_lane} step0 source metadata drift")
 
     trainer = manifest.get("trainer", {})
     if (
-        int(trainer.get("epoch_zero_based", -1)) != epochs - 1
-        or int(trainer.get("pipeline_build_count", -1)) != 1
-        or int(trainer.get("optimizer_updates", -1)) != expected_updates
-        or int(trainer.get("ema_updates", -1)) != expected_updates
+        not _is_exact_int(trainer.get("epoch_zero_based"), epochs - 1)
+        or not _is_exact_int(trainer.get("pipeline_build_count"), 1)
+        or not _is_exact_int(trainer.get("optimizer_updates"), expected_updates)
+        or not _is_exact_int(trainer.get("ema_updates"), expected_updates)
     ):
         raise ValueError(f"Stage C {expected_lane} trainer completion drift")
     expected_criterion = {
@@ -1919,7 +1963,7 @@ def _validate_run_manifest(
         "stage_c_lane": expected_lane if expected_lane in STAGE_C_METRIC_LANES else None,
         "verified": True,
     }
-    if trainer.get("criterion_audit") != expected_criterion:
+    if not _strict_json_equal(trainer.get("criterion_audit"), expected_criterion):
         raise ValueError(f"Stage C {expected_lane} criterion audit drift")
 
     loader_audit = trainer.get("loader_audit")
@@ -1934,13 +1978,13 @@ def _validate_run_manifest(
         expected_batches = math.ceil(SOURCE_COUNTS[split] / STAGE_C_BATCH)
         if (
             not isinstance(report, Mapping)
-            or int(report.get("count", -1)) != SOURCE_COUNTS[split]
-            or int(report.get("batch", -1)) != STAGE_C_BATCH
-            or int(report.get("batches", -1)) != expected_batches
-            or report.get("drop_last") is not False
-            or report.get("augment") is not False
-            or report.get("rect") is not False
-            or report.get("membership_sha256") != expected_memberships[split]
+            or not _is_exact_int(report.get("count"), SOURCE_COUNTS[split])
+            or not _is_exact_int(report.get("batch"), STAGE_C_BATCH)
+            or not _is_exact_int(report.get("batches"), expected_batches)
+            or not _is_exact_bool(report.get("drop_last"), False)
+            or not _is_exact_bool(report.get("augment"), False)
+            or not _is_exact_bool(report.get("rect"), False)
+            or not _strict_json_equal(report.get("membership_sha256"), expected_memberships[split])
             or not isinstance(report.get("label_cache"), str)
             or not _is_sha256(report.get("label_cache_sha256"))
         ):
@@ -1971,35 +2015,38 @@ def _validate_run_manifest(
         checkpoint_path = checkpoint.get("path")
         checkpoint_sha = checkpoint.get("sha256")
         if (
-            int(checkpoint.get("expected_epoch_zero_based", -1)) != epoch
-            or int(checkpoint.get("epoch", -1)) != epoch
-            or int(checkpoint.get("updates", -1)) != expected_epoch_updates
-            or checkpoint.get("task") != "depth"
-            or checkpoint.get("cal_a") != 1.0
-            or checkpoint.get("cal_b") != 0.0
-            or checkpoint.get("criterion_none") is not True
-            or checkpoint.get("dynamic_forward_none") is not True
-            or checkpoint.get("ultralytics_version") != "8.4.130"
-            or int(checkpoint.get("size_bytes", 0)) <= 0
+            not _is_exact_int(checkpoint.get("expected_epoch_zero_based"), epoch)
+            or not _is_exact_int(checkpoint.get("epoch"), epoch)
+            or not _is_exact_int(checkpoint.get("updates"), expected_epoch_updates)
+            or not _strict_json_equal(checkpoint.get("task"), "depth")
+            or not _is_exact_float(checkpoint.get("cal_a"), 1.0)
+            or not _is_exact_float(checkpoint.get("cal_b"), 0.0)
+            or not _is_exact_bool(checkpoint.get("criterion_none"), True)
+            or not _is_exact_bool(checkpoint.get("dynamic_forward_none"), True)
+            or not _strict_json_equal(checkpoint.get("ultralytics_version"), "8.4.130")
+            or type(checkpoint.get("size_bytes")) is not int
+            or checkpoint.get("size_bytes") <= 0
             or not isinstance(checkpoint_path, str)
             or not _is_sha256(checkpoint_sha)
         ):
             raise ValueError(f"Stage C {expected_lane} checkpoint {epoch} identity drift")
         checkpoint_args = checkpoint.get("train_args", {})
         if (
-            {key: checkpoint_args.get(key) for key in frozen_checkpoint_args} != frozen_checkpoint_args
-            or checkpoint_args.get("data") != overrides.get("data")
-            or checkpoint_args.get("device") != overrides.get("device")
-            or checkpoint_args.get("project") != overrides.get("project")
-            or checkpoint_args.get("name") != "train"
+            not _strict_json_equal(
+                {key: checkpoint_args.get(key) for key in frozen_checkpoint_args}, frozen_checkpoint_args
+            )
+            or not _strict_json_equal(checkpoint_args.get("data"), overrides.get("data"))
+            or not _strict_json_equal(checkpoint_args.get("device"), overrides.get("device"))
+            or not _strict_json_equal(checkpoint_args.get("project"), overrides.get("project"))
+            or not _strict_json_equal(checkpoint_args.get("name"), "train")
         ):
             raise ValueError(f"Stage C {expected_lane} checkpoint {epoch} train args drift")
         serialization_audit = record.get("serialization_audit")
         if (
             not isinstance(serialization_audit, Mapping)
             or set(serialization_audit) != {"fp16_max", "model", "ema", "optimizer", "upstream_repair_required"}
-            or float(serialization_audit.get("fp16_max", 0.0)) != float(torch.finfo(torch.float16).max)
-            or serialization_audit.get("upstream_repair_required") is not False
+            or not _is_exact_float(serialization_audit.get("fp16_max"), float(torch.finfo(torch.float16).max))
+            or not _is_exact_bool(serialization_audit.get("upstream_repair_required"), False)
         ):
             raise ValueError(f"Stage C {expected_lane} checkpoint serialization audit {epoch} drift")
         for state_name in ("model", "ema", "optimizer"):
@@ -2016,30 +2063,38 @@ def _validate_run_manifest(
             if (
                 not isinstance(state_audit, Mapping)
                 or set(state_audit) != required_keys
-                or int(state_audit.get("floating_tensor_count", 0)) <= 0
-                or int(state_audit.get("element_count", 0)) <= 0
-                or not isinstance(state_audit.get("max_abs"), (int, float))
-                or not math.isfinite(float(state_audit["max_abs"]))
-                or float(state_audit["max_abs"]) < 0.0
-                or float(state_audit["max_abs"]) > float(torch.finfo(torch.float16).max)
-                or state_audit.get("finite") is not True
-                or state_audit.get("fp16_representable") is not True
-                or (state_name == "optimizer" and int(state_audit.get("fp16_converted_tensor_count", 0)) <= 0)
+                or type(state_audit.get("floating_tensor_count")) is not int
+                or state_audit.get("floating_tensor_count") <= 0
+                or type(state_audit.get("element_count")) is not int
+                or state_audit.get("element_count") <= 0
+                or not _is_finite_json_number(state_audit.get("max_abs"))
+                or state_audit.get("max_abs") < 0.0
+                or state_audit.get("max_abs") > float(torch.finfo(torch.float16).max)
+                or not _is_exact_bool(state_audit.get("finite"), True)
+                or not _is_exact_bool(state_audit.get("fp16_representable"), True)
+                or (
+                    state_name == "optimizer"
+                    and type(state_audit.get("fp16_converted_tensor_count")) is not int
+                )
+                or (
+                    state_name == "optimizer"
+                    and state_audit.get("fp16_converted_tensor_count") <= 0
+                )
             ):
                 raise ValueError(f"Stage C {expected_lane} {state_name} serialization audit {epoch} drift")
         if (
-            int(record.get("epoch_zero_based", -1)) != epoch
-            or int(record.get("optimizer_updates", -1)) != expected_epoch_updates
-            or int(record.get("ema_updates", -1)) != expected_epoch_updates
-            or record.get("path") != checkpoint_path
-            or record.get("sha256") != checkpoint_sha
+            not _is_exact_int(record.get("epoch_zero_based"), epoch)
+            or not _is_exact_int(record.get("optimizer_updates"), expected_epoch_updates)
+            or not _is_exact_int(record.get("ema_updates"), expected_epoch_updates)
+            or not _strict_json_equal(record.get("path"), checkpoint_path)
+            or not _strict_json_equal(record.get("sha256"), checkpoint_sha)
         ):
             raise ValueError(f"Stage C {expected_lane} trainer epoch record {epoch} drift")
         if (
-            int(row.get("epoch", -1)) != epoch
-            or int(row.get("optimizer_updates", -1)) != expected_epoch_updates
-            or row.get("checkpoint") != checkpoint_path
-            or row.get("checkpoint_sha256") != checkpoint_sha
+            not _is_exact_int(row.get("epoch"), epoch)
+            or not _is_exact_int(row.get("optimizer_updates"), expected_epoch_updates)
+            or not _strict_json_equal(row.get("checkpoint"), checkpoint_path)
+            or not _strict_json_equal(row.get("checkpoint_sha256"), checkpoint_sha)
         ):
             raise ValueError(f"Stage C {expected_lane} curve/checkpoint binding drift at epoch {epoch}")
         scenes = row.get("per_scene")
@@ -2051,9 +2106,9 @@ def _validate_run_manifest(
                 raise ValueError(f"Stage C {expected_lane} curve scene drift: epoch={epoch} scene={scene}")
             scene_metrics = [scene_report.get(key) for key in ("epe_m", "rmse_m", "scale_ratio")]
             if (
-                int(scene_report.get("image_count", -1)) != expected_count
-                or int(scene_report.get("true_head_total_count", -1)) != expected_count * 88 * 160
-                or not all(isinstance(value, (int, float)) and math.isfinite(float(value)) for value in scene_metrics)
+                not _is_exact_int(scene_report.get("image_count"), expected_count)
+                or not _is_exact_int(scene_report.get("true_head_total_count"), expected_count * 88 * 160)
+                or not all(_is_finite_json_number(value) for value in scene_metrics)
             ):
                 raise ValueError(f"Stage C {expected_lane} curve scene drift: epoch={epoch} scene={scene}")
 
@@ -2064,10 +2119,10 @@ def _validate_run_manifest(
     if (
         not isinstance(loss_history.get("path"), str)
         or not _is_sha256(loss_history.get("sha256"))
-        or int(loss_history.get("row_count", -1)) != epochs
+        or not _is_exact_int(loss_history.get("row_count"), epochs)
         or not isinstance(loss_columns, list)
         or not {"epoch", "time", *required_loss_columns}.issubset(loss_columns)
-        or loss_history.get("required_loss_columns") != required_loss_columns
+        or not _strict_json_equal(loss_history.get("required_loss_columns"), required_loss_columns)
         or not isinstance(loss_summaries, Mapping)
         or set(loss_summaries) != set(required_loss_columns)
     ):
@@ -2078,10 +2133,10 @@ def _validate_run_manifest(
     for column, summary in loss_summaries.items():
         if not isinstance(summary, Mapping) or set(summary) != {"first", "last", "min", "max"}:
             raise ValueError(f"Stage C {expected_lane} {column} loss summary drift")
-        if not all(isinstance(value, (int, float)) and math.isfinite(float(value)) for value in summary.values()):
+        if not all(_is_finite_json_number(value) for value in summary.values()):
             raise ValueError(f"Stage C {expected_lane} {column} loss summary is non-finite")
     artifacts = manifest.get("artifacts", {})
-    if artifacts.get("results_csv_sha256") != loss_history.get("sha256"):
+    if not _strict_json_equal(artifacts.get("results_csv_sha256"), loss_history.get("sha256")):
         raise ValueError(f"Stage C {expected_lane} results.csv artifact binding drift")
 
     portability = manifest.get("checkpoint_portability", {})
@@ -2096,15 +2151,15 @@ def _validate_run_manifest(
         "path": final_checkpoint.get("path"),
         "sha256": final_checkpoint.get("sha256"),
     }
-    if portability != expected_portability:
+    if not _strict_json_equal(portability, expected_portability):
         raise ValueError(f"Stage C {expected_lane} clean checkpoint portability drift")
 
     expected_gate = evaluate_five_epoch_gate(rows) if epochs == 5 else evaluate_twenty_epoch_gate(rows)
     gate_key = "gate5" if epochs == 5 else "gate20_eligibility"
     gate_artifact_sha_key = f"{gate_key}_json_sha256"
-    if manifest.get(gate_key) != expected_gate:
+    if not _strict_json_equal(manifest.get(gate_key), expected_gate):
         raise ValueError(f"Stage C {expected_lane} embedded {gate_key} drift")
-    if artifacts.get(gate_artifact_sha_key) != _json_payload_sha256(expected_gate):
+    if not _strict_json_equal(artifacts.get(gate_artifact_sha_key), _json_payload_sha256(expected_gate)):
         raise ValueError(f"Stage C {expected_lane} {gate_key} artifact binding drift")
 
     return {
@@ -2150,7 +2205,10 @@ def compare_twenty_epoch_lanes(
             raise ValueError(f"Stage C {label} manifest phase drift")
         if curve.get("protocol") != "Stage A raw/native/identity":
             raise ValueError(f"Stage C {label} curve protocol drift")
-        if curve.get("lane") != expected_lane or int(curve.get("epochs", -1)) != 20:
+        if (
+            not _strict_json_equal(curve.get("lane"), expected_lane)
+            or not _is_exact_int(curve.get("epochs"), 20)
+        ):
             raise ValueError(f"Stage C {label} curve lane/epoch drift")
         lineage = _validate_run_manifest(
             manifest,
@@ -2335,9 +2393,9 @@ def _validated_comparison_run(
     if manifest.get("phase") != expected_phase:
         raise ValueError(f"Stage C {label} manifest phase drift")
     if (
-        curve.get("protocol") != "Stage A raw/native/identity"
-        or curve.get("lane") != lane
-        or int(curve.get("epochs", -1)) != epochs
+        not _strict_json_equal(curve.get("protocol"), "Stage A raw/native/identity")
+        or not _strict_json_equal(curve.get("lane"), lane)
+        or not _is_exact_int(curve.get("epochs"), epochs)
     ):
         raise ValueError(f"Stage C {label} curve protocol/lane/epoch drift")
     lineage = _validate_run_manifest(
