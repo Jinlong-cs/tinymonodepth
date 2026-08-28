@@ -50,6 +50,7 @@ from tinymonodepth.stage_c import (
     _audit_results_csv,
     _bind_stage_c_trainer,
     _load_verified_official_depth_model,
+    _recompute_decision_file,
     _verify_clean_checkpoint_load,
     build_parser,
     compare_cumulative_candidate_lanes as _compare_cumulative_candidate_lanes,
@@ -63,6 +64,7 @@ from tinymonodepth.stage_c import (
     training_overrides,
     verify_forward_and_gradient_contract,
     verify_five_epoch_prerequisite,
+    verify_reference_prerequisite,
     verify_loss_contract,
     verify_predecessor_decision,
     write_cumulative_candidate_comparison,
@@ -247,8 +249,10 @@ def _manifest(lane: str, curve: dict, *, epochs: int | None = None) -> dict:
         "status": "completed",
         "lane": lane,
         "phase": "five-epoch-early-gate" if epochs == 5 else "twenty-epoch-extension",
+        "reference_only": False,
         "diagnostic_only": False,
         "five_epoch_prerequisite": prerequisite,
+        "reference_prerequisite": None,
         gate_key: gate,
         "source_code": _trusted_source_identity(),
         "source_checkpoint": {
@@ -461,6 +465,8 @@ def _materialize_lineage_run(
     saturation_count: int,
     predecessor_decision: dict | None = None,
     five_epoch_prerequisite: dict | None = None,
+    reference_only: bool = False,
+    reference_prerequisite: dict | None = None,
 ) -> tuple[Path, Path, dict, dict]:
     """Materialize a manifest/curve pair after all lineage fields are known."""
     curve = _lineage_curve(
@@ -476,6 +482,10 @@ def _materialize_lineage_run(
         manifest["diagnostic_only"] = bool(predecessor_decision.get("diagnostic_only", False))
     if five_epoch_prerequisite is not None:
         manifest["five_epoch_prerequisite"] = deepcopy(five_epoch_prerequisite)
+    if reference_only:
+        manifest["reference_only"] = True
+        manifest["reference_prerequisite"] = deepcopy(reference_prerequisite)
+        manifest["five_epoch_prerequisite"] = None
     manifest_path = _write_fixture_json(root / f"{lane}-{epochs}-manifest.json", manifest)
     curve_path = _write_fixture_json(root / f"{lane}-{epochs}-curve.json", curve)
     return manifest_path, curve_path, manifest, curve
@@ -544,6 +554,52 @@ def _build_c1_20_failed_lineage(tmp_path: Path, monkeypatch: pytest.MonkeyPatch)
         "clamp20": clamp20,
         "c1_20": c1_20_path,
         "c1_20_report": c1_20_report,
+    }
+
+
+def _build_c1_reference_lineage(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> dict:
+    """Create a file-backed failed-but-eligible C1-5 reference authorization."""
+    monkeypatch.setattr(
+        "tinymonodepth.stage_c.source_code_identity", lambda _commit: _trusted_source_identity()
+    )
+    root = tmp_path / "reference-c1"
+    # Both lanes are absolutely eligible against the frozen baseline, but the
+    # candidate does not strictly improve the matched control.  This is the
+    # precise Option-B state that authorizes a reference-only C1-20 run.
+    control5 = _materialize_lineage_run(
+        root, "control", epochs=5, epe=1.0, rmse=1.0, saturation_count=50
+    )
+    clamp5 = _materialize_lineage_run(
+        root, "clamp-ste", epochs=5, epe=1.0, rmse=1.0, saturation_count=50
+    )
+    decision = root / "c1-5-reference-decision.json"
+    report = write_cumulative_candidate_comparison(
+        control5[0],
+        control5[1],
+        clamp5[0],
+        clamp5[1],
+        decision,
+        candidate_lane="clamp-ste",
+        epochs=5,
+    )
+    assert report["passed"] is False
+    assert report["candidate_absolute_eligibility"] is True
+    assert report["reference_extension_authorized"] is True
+    assert report["selected_candidate"] is None
+    assert report["next_lane"] == "clamp-ste"
+    assert report["next_epochs"] == 20
+    assert report["transition_kind"] == "reference-extension"
+    summary = verify_reference_prerequisite(
+        decision,
+        trusted_source_identity=_trusted_source_identity(),
+    )
+    return {
+        "root": root,
+        "control5": control5,
+        "clamp5": clamp5,
+        "decision": decision,
+        "report": report,
+        "summary": summary,
     }
 
 
@@ -1796,10 +1852,13 @@ def test_twenty_epoch_comparison_writer_hashes_inputs_and_refuses_overwrite(
     candidate_rows[-1]["true_head_ge_5_count"] = 10
     control_curve = _curve("control", control_rows)
     candidate_curve = _curve("clamp-ste", candidate_rows)
+    auth = _build_c1_20_failed_lineage(tmp_path / "auth", monkeypatch)
+    candidate_manifest = _manifest("clamp-ste", candidate_curve, epochs=20)
+    candidate_manifest["five_epoch_prerequisite"] = deepcopy(auth["c1_5_summary"])
     payloads = {
         "control_manifest": _manifest("control", control_curve),
         "control_curve": control_curve,
-        "candidate_manifest": _valid_clamp20_manifest(tmp_path / "auth", monkeypatch, candidate_curve),
+        "candidate_manifest": candidate_manifest,
         "candidate_curve": candidate_curve,
     }
     paths = {}
@@ -1817,6 +1876,7 @@ def test_twenty_epoch_comparison_writer_hashes_inputs_and_refuses_overwrite(
         paths["candidate_manifest"],
         paths["candidate_curve"],
         output,
+        five_epoch_decision_path=auth["c1_5"],
     )
     assert report["passed"] is True
     assert output.is_file()
@@ -1828,6 +1888,7 @@ def test_twenty_epoch_comparison_writer_hashes_inputs_and_refuses_overwrite(
             paths["candidate_manifest"],
             paths["candidate_curve"],
             output,
+            five_epoch_decision_path=auth["c1_5"],
         )
 
 
@@ -1891,6 +1952,393 @@ def test_cumulative_five_epoch_writer_and_twenty_epoch_prerequisite_are_recomput
             candidate_lane="clamp-ste",
             trusted_source_identity=_trusted_source_identity(),
         )
+
+
+def test_r7_reference_prerequisite_is_file_backed_failed_but_eligible(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+):
+    reference = _build_c1_reference_lineage(tmp_path, monkeypatch)
+    decision = json.loads(reference["decision"].read_text(encoding="utf-8"))
+    assert set(decision["inputs"]) == {
+        "predecessor_manifest",
+        "predecessor_curve",
+        "candidate_manifest",
+        "candidate_curve",
+    }
+    summary = reference["summary"]
+    assert summary["path"] == str(reference["decision"].resolve())
+    assert summary["sha256"] == hashlib.sha256(reference["decision"].read_bytes()).hexdigest()
+    assert summary["candidate_lane"] == "clamp-ste"
+    assert summary["predecessor_lane"] == "control"
+    assert summary["passed"] is False
+    assert summary["selected_candidate"] is None
+    assert summary["reference_extension_authorized"] is True
+    assert summary["candidate_absolute_eligibility"] is True
+    assert summary["next_lane"] == "clamp-ste"
+    assert summary["next_epochs"] == 20
+    assert summary["transition_kind"] == "reference-extension"
+
+
+@pytest.mark.parametrize(
+    ("field", "value"),
+    [
+        ("passed", True),
+        ("candidate_absolute_eligibility", False),
+        ("reference_extension_authorized", False),
+        ("selected_candidate", "clamp-ste"),
+        ("next_lane", "metric-loss"),
+        ("next_epochs", 5),
+        ("next_epochs", 20.0),
+        ("transition_kind", "next-lane"),
+        ("candidate_lane", "metric-loss"),
+        ("epochs", 20),
+    ],
+)
+def test_r7_reference_prerequisite_rejects_tampered_transition(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    field: str,
+    value: object,
+):
+    reference = _build_c1_reference_lineage(tmp_path, monkeypatch)
+    payload = json.loads(reference["decision"].read_text(encoding="utf-8"))
+    payload[field] = value
+    tampered = _write_fixture_json(tmp_path / f"tampered-{field}.json", payload)
+    with pytest.raises(ValueError):
+        verify_reference_prerequisite(
+            tampered,
+            trusted_source_identity=_trusted_source_identity(),
+        )
+
+
+def test_r7_reference_prerequisite_rejects_source_identity_drift(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+):
+    reference = _build_c1_reference_lineage(tmp_path, monkeypatch)
+    wrong_source = _trusted_source_identity()
+    wrong_source["commit"] = "b" * 40
+    wrong_source["git_head"] = "b" * 40
+    with pytest.raises(ValueError, match="source identity|source commit"):
+        verify_reference_prerequisite(
+            reference["decision"],
+            trusted_source_identity=wrong_source,
+        )
+
+
+@pytest.mark.parametrize("missing_field", ["five_epoch_prerequisite", "reference_prerequisite"])
+def test_r7_manifest_requires_explicit_lineage_keys(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    missing_field: str,
+):
+    reference = _build_c1_reference_lineage(tmp_path, monkeypatch)
+    candidate_manifest = deepcopy(reference["clamp5"][2])
+    candidate_manifest.pop(missing_field)
+    with pytest.raises(ValueError, match=f"missing {missing_field} field"):
+        compare_cumulative_candidate_lanes(
+            reference["control5"][2],
+            reference["control5"][3],
+            candidate_manifest,
+            reference["clamp5"][3],
+            candidate_lane="clamp-ste",
+            epochs=5,
+        )
+
+
+@pytest.mark.parametrize("passing", [True, False])
+def test_r7_reference_c1_20_writer_and_recursive_recompute(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    passing: bool,
+):
+    reference = _build_c1_reference_lineage(tmp_path, monkeypatch)
+    root = tmp_path / ("reference-c1-20-pass" if passing else "reference-c1-20-fail")
+    control20 = _materialize_lineage_run(
+        root,
+        "control",
+        epochs=20,
+        epe=1.2,
+        rmse=2.0,
+        saturation_count=100,
+    )
+    candidate20 = _materialize_lineage_run(
+        root,
+        "clamp-ste",
+        epochs=20,
+        epe=0.9 if passing else 1.1,
+        rmse=2.0,
+        saturation_count=10 if passing else 20,
+        reference_only=True,
+        reference_prerequisite=reference["summary"],
+    )
+    output = root / "reference-c1-20-decision.json"
+    report = write_twenty_epoch_comparison(
+        control20[0],
+        control20[1],
+        candidate20[0],
+        candidate20[1],
+        output,
+        reference_decision_path=reference["decision"],
+    )
+    assert report["reference_only"] is True
+    assert report["reference_prerequisite"] == reference["summary"]
+    assert report["inputs"]["reference_decision"]["path"] == str(reference["decision"].resolve())
+    assert report["inputs"]["reference_decision"]["sha256"] == hashlib.sha256(
+        reference["decision"].read_bytes()
+    ).hexdigest()
+    if passing:
+        assert report["passed"] is True
+        assert report["selected_candidate"] == "clamp-ste"
+        assert report["next_lane"] is None
+        with pytest.raises(ValueError, match="failed direct-predecessor|passed"):
+            verify_predecessor_decision(
+                output,
+                current_lane="metric-loss",
+                current_epochs=5,
+                trusted_source_identity=_trusted_source_identity(),
+            )
+    else:
+        assert report["passed"] is False
+        assert report["selected_candidate"] is None
+        assert report["next_lane"] == "metric-loss"
+        assert report["next_epochs"] == 5
+        predecessor = verify_predecessor_decision(
+            output,
+            current_lane="metric-loss",
+            current_epochs=5,
+            trusted_source_identity=_trusted_source_identity(),
+        )
+        assert predecessor["passed"] is False
+        assert predecessor["predecessor_lane"] == "clamp-ste"
+
+    recomputed_path, recomputed = _recompute_decision_file(
+        output,
+        trusted_source_identity=_trusted_source_identity(),
+    )
+    assert recomputed_path == output.resolve()
+    recorded = dict(report)
+    recorded.pop("created_at")
+    recorded.pop("inputs")
+    assert recorded == recomputed
+
+
+def test_r7_c1_20_decision_requires_explicit_epoch_field(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+):
+    """A dedicated C1-20 decision must not recover a deleted epoch from its lane."""
+    reference = _build_c1_reference_lineage(tmp_path, monkeypatch)
+    root = tmp_path / "reference-epoch-field"
+    control20 = _materialize_lineage_run(
+        root, "control", epochs=20, epe=1.2, rmse=2.0, saturation_count=100
+    )
+    candidate20 = _materialize_lineage_run(
+        root,
+        "clamp-ste",
+        epochs=20,
+        epe=1.1,
+        rmse=2.0,
+        saturation_count=20,
+        reference_only=True,
+        reference_prerequisite=reference["summary"],
+    )
+    output = root / "decision.json"
+    write_twenty_epoch_comparison(
+        control20[0],
+        control20[1],
+        candidate20[0],
+        candidate20[1],
+        output,
+        reference_decision_path=reference["decision"],
+    )
+    payload = json.loads(output.read_text(encoding="utf-8"))
+    payload.pop("epochs")
+    tampered = _write_fixture_json(root / "missing-epochs.json", payload)
+    with pytest.raises(ValueError, match="epoch count is missing"):
+        _recompute_decision_file(
+            tampered,
+            trusted_source_identity=_trusted_source_identity(),
+        )
+
+
+def test_r7_reference_writer_requires_exactly_one_authority_and_marker(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+):
+    reference = _build_c1_reference_lineage(tmp_path, monkeypatch)
+    root = tmp_path / "reference-writer-contract"
+    control20 = _materialize_lineage_run(
+        root, "control", epochs=20, epe=1.2, rmse=2.0, saturation_count=100
+    )
+    reference_candidate = _materialize_lineage_run(
+        root,
+        "clamp-ste",
+        epochs=20,
+        epe=0.9,
+        rmse=2.0,
+        saturation_count=10,
+        reference_only=True,
+        reference_prerequisite=reference["summary"],
+    )
+    normal_candidate = _materialize_lineage_run(
+        root / "normal",
+        "clamp-ste",
+        epochs=20,
+        epe=0.9,
+        rmse=2.0,
+        saturation_count=10,
+    )
+    # A reference candidate cannot silently carry the normal authority edge.
+    with pytest.raises(ValueError, match="forbids five_epoch_decision"):
+        write_twenty_epoch_comparison(
+            control20[0],
+            control20[1],
+            reference_candidate[0],
+            reference_candidate[1],
+            root / "both.json",
+            five_epoch_decision_path=reference["decision"],
+            reference_decision_path=reference["decision"],
+        )
+    with pytest.raises(ValueError, match="requires reference_decision_path"):
+        write_twenty_epoch_comparison(
+            control20[0],
+            control20[1],
+            reference_candidate[0],
+            reference_candidate[1],
+            root / "missing-reference.json",
+        )
+    with pytest.raises(ValueError, match="forbids reference_decision_path"):
+        write_twenty_epoch_comparison(
+            control20[0],
+            control20[1],
+            normal_candidate[0],
+            normal_candidate[1],
+            root / "normal-reference.json",
+            reference_decision_path=reference["decision"],
+        )
+    assert not (root / "both.json").exists()
+    assert not (root / "missing-reference.json").exists()
+    assert not (root / "normal-reference.json").exists()
+
+
+def test_r7_reference_decision_tamper_and_cycle_fail_closed(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+):
+    reference = _build_c1_reference_lineage(tmp_path, monkeypatch)
+    root = tmp_path / "reference-tamper"
+    control20 = _materialize_lineage_run(
+        root, "control", epochs=20, epe=1.2, rmse=2.0, saturation_count=100
+    )
+    candidate20 = _materialize_lineage_run(
+        root,
+        "clamp-ste",
+        epochs=20,
+        epe=1.1,
+        rmse=2.0,
+        saturation_count=20,
+        reference_only=True,
+        reference_prerequisite=reference["summary"],
+    )
+    output = root / "decision.json"
+    write_twenty_epoch_comparison(
+        control20[0],
+        control20[1],
+        candidate20[0],
+        candidate20[1],
+        output,
+        reference_decision_path=reference["decision"],
+    )
+
+    # The recursion guard is fail-closed even when called with an active path.
+    with pytest.raises(ValueError, match="lineage cycle"):
+        _recompute_decision_file(
+            output,
+            trusted_source_identity=_trusted_source_identity(),
+            _decision_stack=frozenset({str(output.resolve())}),
+        )
+
+    original_reference = reference["decision"].read_bytes()
+    reference["decision"].write_bytes(original_reference + b" ")
+    with pytest.raises(ValueError, match="SHA mismatch"):
+        _recompute_decision_file(
+            output,
+            trusted_source_identity=_trusted_source_identity(),
+        )
+    reference["decision"].write_bytes(original_reference)
+
+    original_candidate_curve = candidate20[1].read_bytes()
+    candidate20[1].write_bytes(original_candidate_curve + b" ")
+    with pytest.raises(ValueError, match="SHA mismatch"):
+        _recompute_decision_file(
+            output,
+            trusted_source_identity=_trusted_source_identity(),
+        )
+    candidate20[1].write_bytes(original_candidate_curve)
+
+    tampered = json.loads(output.read_text(encoding="utf-8"))
+    tampered["inputs"]["five_epoch_decision"] = tampered["inputs"]["reference_decision"]
+    tampered_path = _write_fixture_json(root / "tampered-input-set.json", tampered)
+    with pytest.raises(ValueError, match="input set drift"):
+        _recompute_decision_file(
+            tampered_path,
+            trusted_source_identity=_trusted_source_identity(),
+        )
+
+
+def test_r7_parser_rejects_both_authority_options():
+    common = [
+        "--model",
+        "model.pt",
+        "--data",
+        "data.yaml",
+        "--output-dir",
+        "run",
+        "--device",
+        "0",
+        "--lane",
+        "clamp-ste",
+        "--epochs",
+        "20",
+        "--source-commit",
+        "a" * 40,
+    ]
+    with pytest.raises(SystemExit):
+        build_parser().parse_args(
+            [
+                *common,
+                "--five-epoch-decision",
+                "five.json",
+                "--reference-decision",
+                "reference.json",
+            ]
+        )
+
+
+@pytest.mark.parametrize(
+    "lane,epochs,reference_epochs",
+    [("metric-loss", 20, 5), ("clamp-ste", 5, 5)],
+)
+def test_r7_runtime_rejects_invalid_reference_before_output_creation(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    lane: str,
+    epochs: int,
+    reference_epochs: int,
+):
+    monkeypatch.setattr("tinymonodepth.stage_c.source_code_identity", lambda _commit: _trusted_source_identity())
+    output = tmp_path / "run"
+    with pytest.raises(ValueError, match="reference-decision is allowed only"):
+        run_stage_c(
+            RunConfig(
+                model=tmp_path / "model.pt",
+                data=tmp_path / "data.yaml",
+                output_dir=output,
+                device="0",
+                lane=lane,
+                source_commit="a" * 40,
+                epochs=epochs,
+                reference_decision=tmp_path / f"reference-{reference_epochs}.json",
+            )
+        )
+    assert not output.exists()
 
 
 def test_clean_process_checkpoint_portability_requires_training_only_state_to_be_stripped(tmp_path: Path):

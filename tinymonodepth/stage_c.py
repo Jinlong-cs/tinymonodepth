@@ -135,6 +135,7 @@ class RunConfig:
     epochs: int = STAGE_C_EPOCHS
     five_epoch_decision: Path | None = None
     predecessor_decision: Path | None = None
+    reference_decision: Path | None = None
 
 
 def _utc_now() -> str:
@@ -168,6 +169,28 @@ def _write_json(path: Path, payload: Any) -> None:
 def _json_payload_sha256(payload: Any) -> str:
     serialized = json.dumps(_jsonable(payload), indent=2, sort_keys=True) + "\n"
     return hashlib.sha256(serialized.encode()).hexdigest()
+
+
+def _strict_json_equal(left: Any, right: Any) -> bool:
+    """Compare JSON-like values without Python's bool/int coercion.
+
+    Ordinary Python equality considers ``True == 1`` and ``20.0 == 20``.
+    Decision artifacts are an authenticated protocol, so a type-only tamper
+    must not be accepted merely because its numeric value compares equal.
+    Containers are traversed recursively while preserving mapping keys and
+    list order.
+    """
+    if type(left) is not type(right):
+        return False
+    if isinstance(left, Mapping):
+        if set(left) != set(right):
+            return False
+        return all(_strict_json_equal(left[key], right[key]) for key in left)
+    if isinstance(left, (list, tuple)):
+        return len(left) == len(right) and all(
+            _strict_json_equal(item_left, item_right) for item_left, item_right in zip(left, right)
+        )
+    return left == right
 
 
 def source_code_identity(source_commit: str) -> dict[str, Any]:
@@ -1424,6 +1447,11 @@ def _is_sha256(value: Any) -> bool:
     return isinstance(value, str) and re.fullmatch(r"[0-9a-f]{64}", value) is not None
 
 
+def _is_exact_int(value: Any, expected: int) -> bool:
+    """Return true only for a JSON integer, not a float or boolean coercion."""
+    return type(value) is int and value == expected
+
+
 def _validate_source_identity(
     manifest: Mapping[str, Any], expected_lane: str, trusted_source_identity: Mapping[str, Any]
 ) -> None:
@@ -1655,22 +1683,39 @@ def _validate_run_manifest(
     _validate_loss_contract(manifest, expected_lane)
 
     decision_stack = _decision_stack or frozenset()
+    # These lineage fields are part of the v1 manifest schema on every lane.
+    # Keep an explicit presence check so a missing key cannot be silently
+    # treated as the same thing as an intentional JSON ``null``.
+    for field in ("five_epoch_prerequisite", "reference_prerequisite"):
+        if field not in manifest:
+            raise ValueError(f"Stage C {expected_lane} manifest missing {field} field")
     prerequisite = manifest.get("five_epoch_prerequisite")
+    reference_prerequisite = manifest.get("reference_prerequisite")
     verified_prerequisite: dict[str, Any] | None = None
-    requires_prerequisite = epochs == 20 and expected_lane != "control"
-    if requires_prerequisite:
-        expected_keys = {
-            "path",
-            "sha256",
-            "candidate_lane",
-            "predecessor_lane",
-            "source_commit",
-            "passed",
-            "advance_to_20_epochs",
-        }
+    verified_reference_prerequisite: dict[str, Any] | None = None
+
+    # ``reference_only`` is deliberately an explicit, typed marker.  It is
+    # valid only for the C1 (clamp-STE) 20-epoch extension and is not the same
+    # state as the C3 diagnostic-only route.
+    if "reference_only" not in manifest or not isinstance(manifest.get("reference_only"), bool):
+        raise ValueError(f"Stage C {expected_lane} reference-only marker drift")
+    reference_only = bool(manifest["reference_only"])
+
+    prerequisite_keys = {
+        "path",
+        "sha256",
+        "candidate_lane",
+        "predecessor_lane",
+        "source_commit",
+        "passed",
+        "advance_to_20_epochs",
+    }
+
+    def _verify_normal_five_prerequisite() -> None:
+        nonlocal verified_prerequisite
         if (
             not isinstance(prerequisite, Mapping)
-            or set(prerequisite) != expected_keys
+            or set(prerequisite) != prerequisite_keys
             or not isinstance(prerequisite.get("path"), str)
             or not _is_sha256(prerequisite.get("sha256"))
             or prerequisite.get("candidate_lane") != expected_lane
@@ -1686,10 +1731,76 @@ def _validate_run_manifest(
             trusted_source_identity=trusted_source_identity,
             _decision_stack=decision_stack,
         )
-        if dict(prerequisite) != verified_prerequisite:
+        if not _strict_json_equal(prerequisite, verified_prerequisite):
             raise ValueError(f"Stage C {expected_lane} 5-epoch prerequisite content drift")
-    elif prerequisite is not None:
-        raise ValueError(f"Stage C {expected_lane} has an unexpected 5-epoch prerequisite")
+
+    # A non-control 20-epoch run normally requires a passed 5-epoch gate.
+    # C1 has one narrowly-scoped exception: a failed but absolutely eligible
+    # C1-5 decision can be used only as a reference extension.  The two
+    # prerequisite forms are mutually exclusive and all other epochs/lanes
+    # reject them.
+    requires_prerequisite = epochs == 20 and expected_lane != "control"
+    if requires_prerequisite and expected_lane == "clamp-ste" and reference_only:
+        if prerequisite is not None:
+            raise ValueError("Stage C clamp-ste reference-only run cannot carry five-epoch prerequisite")
+        if (
+            not isinstance(reference_prerequisite, Mapping)
+            or set(reference_prerequisite)
+            != {
+                "path",
+                "sha256",
+                "candidate_lane",
+                "predecessor_lane",
+                "source_commit",
+                "passed",
+                "selected_candidate",
+                "reference_extension_authorized",
+                "candidate_absolute_eligibility",
+                "next_lane",
+                "next_epochs",
+                "transition_kind",
+            }
+            or not isinstance(reference_prerequisite.get("path"), str)
+            or not _is_sha256(reference_prerequisite.get("sha256"))
+            or reference_prerequisite.get("candidate_lane") != "clamp-ste"
+            or reference_prerequisite.get("predecessor_lane") != "control"
+            or reference_prerequisite.get("source_commit") != manifest["source_code"]["commit"]
+            or reference_prerequisite.get("passed") is not False
+            or reference_prerequisite.get("selected_candidate") is not None
+            or reference_prerequisite.get("reference_extension_authorized") is not True
+            or reference_prerequisite.get("candidate_absolute_eligibility") is not True
+            or reference_prerequisite.get("next_lane") != "clamp-ste"
+            or not _is_exact_int(reference_prerequisite.get("next_epochs"), 20)
+            or reference_prerequisite.get("transition_kind") != "reference-extension"
+        ):
+            raise ValueError("Stage C clamp-ste reference prerequisite drift")
+        verified_reference_prerequisite = verify_reference_prerequisite(
+            reference_prerequisite["path"],
+            trusted_source_identity=trusted_source_identity,
+            _decision_stack=decision_stack,
+        )
+        if not _strict_json_equal(reference_prerequisite, verified_reference_prerequisite):
+            raise ValueError("Stage C clamp-ste reference prerequisite content drift")
+    elif requires_prerequisite:
+        if reference_prerequisite is not None:
+            raise ValueError(f"Stage C {expected_lane} has an unexpected reference prerequisite")
+        if reference_only:
+            raise ValueError(f"Stage C {expected_lane} reference-only mode is unsupported")
+        _verify_normal_five_prerequisite()
+    else:
+        if prerequisite is not None:
+            raise ValueError(f"Stage C {expected_lane} has an unexpected 5-epoch prerequisite")
+        if reference_prerequisite is not None:
+            raise ValueError(f"Stage C {expected_lane} has an unexpected reference prerequisite")
+        if reference_only:
+            raise ValueError(f"Stage C {expected_lane} reference-only mode is unsupported")
+
+    if expected_lane == "clamp-ste" and epochs == 20 and not reference_only:
+        # The ordinary C1-20 path is the only place where a normal passed
+        # five-epoch prerequisite is accepted.  The helper above also keeps
+        # this explicit for readers and future schema changes.
+        if verified_prerequisite is None:
+            _verify_normal_five_prerequisite()
 
     predecessor = manifest.get("predecessor_decision")
     verified_predecessor: dict[str, Any] | None = None
@@ -1704,7 +1815,7 @@ def _validate_run_manifest(
             trusted_source_identity=trusted_source_identity,
             _decision_stack=decision_stack,
         )
-        if dict(predecessor) != verified_predecessor:
+        if not _strict_json_equal(predecessor, verified_predecessor):
             raise ValueError(f"Stage C {expected_lane} predecessor decision content drift")
         if epochs == 20 and verified_predecessor.get("diagnostic_only") is True:
             raise ValueError(f"Stage C {expected_lane} 20-epoch run cannot use diagnostic-only predecessor")
@@ -1998,6 +2109,8 @@ def _validate_run_manifest(
 
     return {
         "five_epoch_prerequisite": verified_prerequisite,
+        "reference_prerequisite": verified_reference_prerequisite,
+        "reference_only": reference_only,
         "predecessor_decision": verified_predecessor,
         "diagnostic_only": expected_diagnostic_only,
     }
@@ -2021,7 +2134,12 @@ def compare_twenty_epoch_lanes(
     trusted_source_identity: Mapping[str, Any],
     _decision_stack: frozenset[str] | None = None,
 ) -> dict[str, Any]:
-    """Apply the frozen matched 20-epoch clamp-gradient decision rule."""
+    """Apply the frozen matched 20-epoch clamp-gradient decision rule.
+
+    Revision 7 also permits a C1 reference-only extension.  The numerical
+    gate is unchanged; only the launch lineage differs.
+    """
+    candidate_lineage: dict[str, Any] | None = None
     for label, manifest, curve, expected_lane in (
         ("control", control_manifest, control_curve, "control"),
         ("candidate", candidate_manifest, candidate_curve, "clamp-ste"),
@@ -2034,7 +2152,7 @@ def compare_twenty_epoch_lanes(
             raise ValueError(f"Stage C {label} curve protocol drift")
         if curve.get("lane") != expected_lane or int(curve.get("epochs", -1)) != 20:
             raise ValueError(f"Stage C {label} curve lane/epoch drift")
-        _validate_run_manifest(
+        lineage = _validate_run_manifest(
             manifest,
             curve,
             expected_lane,
@@ -2042,6 +2160,8 @@ def compare_twenty_epoch_lanes(
             20,
             _decision_stack=_decision_stack,
         )
+        if label == "candidate":
+            candidate_lineage = lineage
         expected_curve_sha = manifest.get("artifacts", {}).get("raw_metric_curve_json_sha256")
         actual_curve_sha = _json_payload_sha256(curve)
         if expected_curve_sha != actual_curve_sha:
@@ -2120,20 +2240,39 @@ def compare_twenty_epoch_lanes(
     }
     passed = all(checks.values())
     candidate_eligible = bool(candidate_gate["eligibility_passed"])
+    reference_only = bool((candidate_lineage or {}).get("reference_only", False))
     if passed:
         selected_candidate = "clamp-ste"
         next_lane = None
         stop_reason = None
+        next_epochs = None
+        transition_kind = "select"
     else:
         selected_candidate = None
         next_lane = "metric-loss"
         stop_reason = None
+        next_epochs = 5
+        transition_kind = "next-lane"
     return {
         "schema_version": 1,
         "protocol": "matched final-epoch19 raw/native/identity comparison",
+        "epochs": 20,
         "control_lane": "control",
         "candidate_lane": "clamp-ste",
         "passed": passed,
+        "reference_only": reference_only,
+        "reference_extension_authorized": False,
+        "candidate_absolute_eligibility": candidate_eligible,
+        "absolute_eligibility": {
+            "control": {
+                "passed": bool(control_gate["eligibility_passed"]),
+                "checks": dict(control_gate.get("checks", {})),
+            },
+            "candidate": {
+                "passed": candidate_eligible,
+                "checks": dict(candidate_gate.get("checks", {})),
+            },
+        },
         "checks": checks,
         "thresholds": {
             "candidate_epe_max_m": TWENTY_EPOCH_EPE_MAX_M,
@@ -2162,7 +2301,13 @@ def compare_twenty_epoch_lanes(
         "per_scene": scene_comparisons,
         "selected_candidate": selected_candidate,
         "next_lane": next_lane,
+        "next_epochs": next_epochs,
+        "transition_kind": transition_kind,
         "stop_reason": stop_reason,
+        "five_epoch_prerequisite": (candidate_lineage or {}).get("five_epoch_prerequisite"),
+        "reference_prerequisite": (candidate_lineage or {}).get("reference_prerequisite"),
+        "predecessor_decision": (candidate_lineage or {}).get("predecessor_decision"),
+        "diagnostic_only": bool((candidate_lineage or {}).get("diagnostic_only", False)),
         "matched_fingerprint": control_fingerprint,
     }
 
@@ -2419,6 +2564,9 @@ def compare_cumulative_candidate_lanes(
     passed = all(checks.values())
     candidate_lineage = candidate.get("lineage", {})
     diagnostic_only = bool(candidate_lineage.get("diagnostic_only", False))
+    reference_only = bool(candidate_lineage.get("reference_only", False))
+    if reference_only:
+        raise ValueError("Stage C reference-only marker is valid only for clamp-ste 20-epoch runs")
     if candidate_lane == "range-penalty" and epochs == 5:
         expected_diagnostic_only = bool(
             candidate_lineage.get("predecessor_decision", {}).get("diagnostic_only") is True
@@ -2427,30 +2575,57 @@ def compare_cumulative_candidate_lanes(
             raise ValueError("Stage C range-penalty diagnostic-only lineage drift")
     elif diagnostic_only:
         raise ValueError("Stage C diagnostic-only marker is only valid for range-penalty 5-epoch runs")
+    # Revision 7 Option B: a failed C1-5 may continue only as a reference
+    # extension when its own absolute 5-epoch eligibility gate passed.  This
+    # transition is intentionally explicit so a stale ``next_lane`` value
+    # cannot be mistaken for C2 authorization.
+    reference_extension_authorized = bool(
+        candidate_lane == "clamp-ste"
+        and epochs == 5
+        and not passed
+        and candidate_eligible
+    )
     if passed and epochs == 20:
         selected_candidate = candidate_lane
         next_lane = None
         next_five_epoch_lane = None
         stop_reason = None
+        next_epochs = None
+        transition_kind = "select"
     elif passed and not diagnostic_only:
         selected_candidate = None
         next_lane = candidate_lane
         next_five_epoch_lane = None
         stop_reason = None
+        next_epochs = 20 if epochs == 5 else None
+        transition_kind = "normal-extension" if epochs == 5 else "next-lane"
+    elif reference_extension_authorized:
+        selected_candidate = None
+        next_lane = "clamp-ste"
+        next_five_epoch_lane = None
+        next_epochs = 20
+        transition_kind = "reference-extension"
+        stop_reason = None
     elif candidate_lane == "clamp-ste":
         selected_candidate = None
-        next_lane = "metric-loss"
-        next_five_epoch_lane = "metric-loss"
-        stop_reason = None
+        next_lane = None
+        next_five_epoch_lane = None
+        next_epochs = None
+        transition_kind = "stop"
+        stop_reason = "clamp-ste 5-epoch result failed absolute eligibility; reference extension is closed"
     elif candidate_lane == "metric-loss":
         selected_candidate = None
         next_lane = "range-penalty"
         next_five_epoch_lane = "range-penalty"
+        next_epochs = 5
+        transition_kind = "next-lane"
         stop_reason = None
     else:
         selected_candidate = None
         next_lane = None
         next_five_epoch_lane = None
+        next_epochs = None
+        transition_kind = "stop"
         stop_reason = (
             "range-penalty 5-epoch result is diagnostic-only because metric-loss lacked an eligible 20-epoch "
             "predecessor"
@@ -2499,12 +2674,28 @@ def compare_cumulative_candidate_lanes(
         # recomputed the referenced decision files.  They are part of the
         # decision core so a later verifier can detect summary tampering.
         "five_epoch_prerequisite": candidate_lineage.get("five_epoch_prerequisite"),
+        "reference_prerequisite": candidate_lineage.get("reference_prerequisite"),
         "predecessor_decision": candidate_lineage.get("predecessor_decision"),
         "selected_candidate": selected_candidate,
         "advance_to_20_epochs": passed and epochs == 5 and not diagnostic_only,
+        "reference_extension_authorized": reference_extension_authorized,
+        "candidate_absolute_eligibility": candidate_eligible,
+        "absolute_eligibility": {
+            "predecessor": {
+                "passed": predecessor_eligible,
+                "checks": dict(predecessor["gate"].get("checks", {})),
+            },
+            "candidate": {
+                "passed": candidate_eligible,
+                "checks": dict(candidate["gate"].get("checks", {})),
+            },
+        },
         "next_five_epoch_lane": next_five_epoch_lane,
         "next_lane": next_lane,
+        "next_epochs": next_epochs,
+        "transition_kind": transition_kind,
         "stop_reason": stop_reason,
+        "reference_only": False,
         "diagnostic_only": diagnostic_only,
         "matched_fingerprint": matched_fingerprint,
     }
@@ -2518,14 +2709,14 @@ def write_twenty_epoch_comparison(
     output_path: str | Path,
     *,
     five_epoch_decision_path: str | Path | None = None,
+    reference_decision_path: str | Path | None = None,
 ) -> dict[str, Any]:
     """Write one fresh, hashed matched C1-20 decision artifact.
 
-    The candidate manifest must carry a recursively verifiable C1-5
-    prerequisite.  Callers may also pass that decision explicitly so the
-    top-level artifact records the extra edge; the four-input form remains a
-    valid revision-6 representation because the candidate manifest itself is
-    SHA-bound and recursively checked.
+    A normal candidate binds ``five_epoch_decision``; a reference-only
+    candidate binds ``reference_decision``.  The two inputs are mutually
+    exclusive and one is required, so the top-level decision cannot silently
+    lose the launch-authority edge.
     """
     inputs = {
         "control_manifest": Path(control_manifest_path).resolve(strict=True),
@@ -2533,7 +2724,21 @@ def write_twenty_epoch_comparison(
         "candidate_manifest": Path(candidate_manifest_path).resolve(strict=True),
         "candidate_curve": Path(candidate_curve_path).resolve(strict=True),
     }
-    if five_epoch_decision_path is not None:
+    candidate_manifest_payload = json.loads(inputs["candidate_manifest"].read_text(encoding="utf-8"))
+    reference_only = candidate_manifest_payload.get("reference_only")
+    if not isinstance(reference_only, bool):
+        raise ValueError("Stage C C1-20 candidate reference-only marker drift")
+    if reference_only:
+        if reference_decision_path is None:
+            raise ValueError("Stage C reference-only C1-20 writer requires reference_decision_path")
+        if five_epoch_decision_path is not None:
+            raise ValueError("Stage C reference-only C1-20 writer forbids five_epoch_decision_path")
+        inputs["reference_decision"] = Path(reference_decision_path).resolve(strict=True)
+    else:
+        if reference_decision_path is not None:
+            raise ValueError("Stage C normal C1-20 writer forbids reference_decision_path")
+        if five_epoch_decision_path is None:
+            raise ValueError("Stage C normal C1-20 writer requires five_epoch_decision_path")
         inputs["five_epoch_decision"] = Path(five_epoch_decision_path).resolve(strict=True)
     destination = Path(output_path).resolve()
     if destination.exists():
@@ -2561,8 +2766,16 @@ def write_twenty_epoch_comparison(
             trusted_source_identity=trusted_source_identity,
         )
         embedded_five = payloads["candidate_manifest"].get("five_epoch_prerequisite")
-        if embedded_five != verified_five:
+        if not _strict_json_equal(embedded_five, verified_five):
             raise ValueError("Stage C C1-20 candidate five-epoch prerequisite does not match bound decision")
+    if "reference_decision" in inputs:
+        verified_reference = verify_reference_prerequisite(
+            inputs["reference_decision"],
+            trusted_source_identity=trusted_source_identity,
+        )
+        embedded_reference = payloads["candidate_manifest"].get("reference_prerequisite")
+        if not _strict_json_equal(embedded_reference, verified_reference):
+            raise ValueError("Stage C C1-20 candidate reference prerequisite does not match bound decision")
     report = compare_twenty_epoch_lanes(
         payloads["control_manifest"],
         payloads["control_curve"],
@@ -2648,7 +2861,7 @@ def write_cumulative_candidate_comparison(
             trusted_source_identity=trusted_source_identity,
         )
         embedded = payloads["candidate_manifest"].get("predecessor_decision")
-        if embedded != verified_predecessor:
+        if not _strict_json_equal(embedded, verified_predecessor):
             raise ValueError("Stage C candidate predecessor decision does not match bound decision file")
     if "five_epoch_decision" in inputs:
         verified_five = verify_five_epoch_prerequisite(
@@ -2657,7 +2870,7 @@ def write_cumulative_candidate_comparison(
             trusted_source_identity=trusted_source_identity,
         )
         embedded = payloads["candidate_manifest"].get("five_epoch_prerequisite")
-        if embedded != verified_five:
+        if not _strict_json_equal(embedded, verified_five):
             raise ValueError("Stage C candidate five-epoch prerequisite does not match bound decision file")
     report = compare_cumulative_candidate_lanes(
         payloads["predecessor_manifest"],
@@ -2696,7 +2909,13 @@ def _recompute_decision_file(
     if not isinstance(decision, Mapping):
         raise ValueError("Stage C decision must be a JSON object")
     candidate_lane = decision.get("candidate_lane")
-    epochs = int(decision.get("epochs", 20 if candidate_lane == "clamp-ste" else -1))
+    raw_epochs = decision.get("epochs")
+    # Every decision, including the dedicated C1-20 comparator, must carry an
+    # explicit integer epoch count.  Do not infer 20 from the lane: omission
+    # is a schema/tamper error, not a backwards-compatible default.
+    if isinstance(raw_epochs, bool) or not isinstance(raw_epochs, int):
+        raise ValueError("Stage C decision epoch count is missing or not an integer")
+    epochs = raw_epochs
     if candidate_lane not in STAGE_C_PREDECESSOR or epochs not in STAGE_C_EPOCH_CHOICES:
         raise ValueError("Stage C decision lane/epoch drift")
     input_records = decision.get("inputs")
@@ -2710,24 +2929,38 @@ def _recompute_decision_file(
         *(("five_epoch_decision",) if epochs == 20 and candidate_lane != "clamp-ste" else ()),
     }
     input_names = set(input_records) if isinstance(input_records, Mapping) else set()
-    # C1-20 uses the dedicated control/candidate comparator.  Its candidate
-    # manifest is required to contain the recursively verified C1-5 proof;
-    # an optional top-level five_epoch_decision can additionally bind that
-    # edge.  Keep the original four-input representation for revision-6
-    # artifacts, since the manifest SHA already authenticates the proof.
-    c1_twenty_inputs = {
+    # C1-20 uses the dedicated control/candidate comparator.  Revision 7
+    # requires exactly one explicit launch-authority edge selected by the
+    # candidate manifest marker: ``five_epoch_decision`` for normal mode or
+    # ``reference_decision`` for reference-only mode.
+    c1_twenty_base_inputs = {
         "control_manifest",
         "control_curve",
         "candidate_manifest",
         "candidate_curve",
-        "five_epoch_decision",
     }
     is_c1_twenty = candidate_lane == "clamp-ste" and epochs == 20
-    legacy_c1_twenty_inputs = c1_twenty_inputs - {"five_epoch_decision"}
-    if is_c1_twenty and (
-        input_names == legacy_c1_twenty_inputs or input_names == c1_twenty_inputs
-    ):
-        required_inputs = input_names
+    if is_c1_twenty:
+        candidate_record = input_records.get("candidate_manifest") if isinstance(input_records, Mapping) else None
+        candidate_path = candidate_record.get("path") if isinstance(candidate_record, Mapping) else None
+        candidate_sha = candidate_record.get("sha256") if isinstance(candidate_record, Mapping) else None
+        if (
+            not isinstance(candidate_record, Mapping)
+            or set(candidate_record) != {"path", "sha256"}
+            or not isinstance(candidate_path, str)
+            or not Path(candidate_path).is_absolute()
+            or not _is_sha256(candidate_sha)
+        ):
+            raise ValueError("Stage C C1-20 candidate manifest input is missing")
+        candidate_path_resolved = Path(candidate_path).resolve(strict=True)
+        if sha256_file(candidate_path_resolved) != candidate_sha:
+            raise ValueError("Stage C decision candidate_manifest SHA mismatch")
+        candidate_payload = json.loads(candidate_path_resolved.read_text(encoding="utf-8"))
+        reference_only = candidate_payload.get("reference_only")
+        if not isinstance(reference_only, bool):
+            raise ValueError("Stage C C1-20 candidate reference-only marker drift")
+        authority_name = "reference_decision" if reference_only else "five_epoch_decision"
+        required_inputs = c1_twenty_base_inputs | {authority_name}
     else:
         required_inputs = cumulative_inputs
     if not isinstance(input_records, Mapping) or input_names != required_inputs:
@@ -2739,7 +2972,11 @@ def _recompute_decision_file(
             raise ValueError(f"Stage C decision {name} identity drift")
         recorded_path = record.get("path")
         recorded_sha = record.get("sha256")
-        if not isinstance(recorded_path, str) or not _is_sha256(recorded_sha):
+        if (
+            not isinstance(recorded_path, str)
+            or not Path(recorded_path).is_absolute()
+            or not _is_sha256(recorded_sha)
+        ):
             raise ValueError(f"Stage C decision {name} identity drift")
         input_path = Path(recorded_path).resolve(strict=True)
         if sha256_file(input_path) != recorded_sha:
@@ -2757,7 +2994,7 @@ def _recompute_decision_file(
             _decision_stack=active_stack,
         )
         candidate_summary = payloads["candidate_manifest"].get("predecessor_decision")
-        if candidate_summary != predecessor_summary:
+        if not _strict_json_equal(candidate_summary, predecessor_summary):
             raise ValueError("Stage C decision predecessor summary does not match its bound decision")
     if "five_epoch_decision" in input_records:
         five_summary = verify_five_epoch_prerequisite(
@@ -2767,8 +3004,17 @@ def _recompute_decision_file(
             _decision_stack=active_stack,
         )
         candidate_summary = payloads["candidate_manifest"].get("five_epoch_prerequisite")
-        if candidate_summary != five_summary:
+        if not _strict_json_equal(candidate_summary, five_summary):
             raise ValueError("Stage C decision five-epoch summary does not match its bound decision")
+    if "reference_decision" in input_records:
+        reference_summary = verify_reference_prerequisite(
+            input_records["reference_decision"]["path"],
+            trusted_source_identity=trusted_source_identity,
+            _decision_stack=active_stack,
+        )
+        candidate_summary = payloads["candidate_manifest"].get("reference_prerequisite")
+        if not _strict_json_equal(candidate_summary, reference_summary):
+            raise ValueError("Stage C decision reference prerequisite does not match its bound decision")
     if is_c1_twenty:
         recomputed = compare_twenty_epoch_lanes(
             payloads["control_manifest"],
@@ -2794,7 +3040,7 @@ def _recompute_decision_file(
     recorded_core = dict(decision)
     recorded_core.pop("created_at", None)
     recorded_core.pop("inputs", None)
-    if recorded_core != recomputed:
+    if not _strict_json_equal(recorded_core, recomputed):
         raise ValueError("Stage C decision does not match recomputed inputs")
     return path, recomputed
 
@@ -2834,6 +3080,67 @@ def verify_five_epoch_prerequisite(
         "source_commit": source_commit,
         "passed": True,
         "advance_to_20_epochs": True,
+    }
+
+
+def verify_reference_prerequisite(
+    decision_path: str | Path,
+    *,
+    trusted_source_identity: Mapping[str, Any],
+    _decision_stack: frozenset[str] | None = None,
+) -> dict[str, Any]:
+    """Verify the failed-but-eligible C1-5 decision used for reference C1-20.
+
+    This is intentionally separate from :func:`verify_five_epoch_prerequisite`:
+    a reference extension is authorized by a *failed* short comparison, while
+    a normal extension is authorized only by a passed comparison.  Returning
+    a fixed summary schema makes the manifest binding auditable and prevents a
+    hand-written transition from opening C1-20.
+    """
+    path, recomputed = _recompute_decision_file(
+        decision_path,
+        trusted_source_identity=trusted_source_identity,
+        _decision_stack=_decision_stack,
+    )
+    absolute = recomputed.get("absolute_eligibility", {})
+    candidate_absolute = recomputed.get("candidate_absolute_eligibility")
+    if isinstance(absolute, Mapping):
+        candidate_report = absolute.get("candidate")
+        if isinstance(candidate_report, Mapping):
+            candidate_absolute = candidate_report.get("passed", candidate_absolute)
+        elif candidate_report is not None:
+            candidate_absolute = candidate_report
+    if (
+        recomputed.get("epochs") != 5
+        or recomputed.get("candidate_lane") != "clamp-ste"
+        or recomputed.get("passed") is not False
+        or recomputed.get("selected_candidate") is not None
+        or recomputed.get("diagnostic_only") is not False
+        or candidate_absolute is not True
+        or recomputed.get("reference_extension_authorized") is not True
+        or recomputed.get("next_lane") != "clamp-ste"
+        or not _is_exact_int(recomputed.get("next_epochs"), 20)
+        or recomputed.get("transition_kind") != "reference-extension"
+    ):
+        raise ValueError(
+            "Stage C clamp-ste did not earn a failed-but-eligible 5-to-20 reference extension"
+        )
+    source_commit = trusted_source_identity.get("commit")
+    if recomputed.get("matched_fingerprint", {}).get("source_code", {}).get("commit") != source_commit:
+        raise ValueError("Stage C reference prerequisite source commit drift")
+    return {
+        "path": str(path),
+        "sha256": sha256_file(path),
+        "candidate_lane": "clamp-ste",
+        "predecessor_lane": "control",
+        "source_commit": source_commit,
+        "passed": False,
+        "selected_candidate": None,
+        "reference_extension_authorized": True,
+        "candidate_absolute_eligibility": True,
+        "next_lane": "clamp-ste",
+        "next_epochs": 20,
+        "transition_kind": "reference-extension",
     }
 
 
@@ -2927,7 +3234,20 @@ def run_stage_c(
     if config.epochs not in STAGE_C_EPOCH_CHOICES:
         raise ValueError(f"Stage C epochs must be one of {STAGE_C_EPOCH_CHOICES}, got {config.epochs}")
     source_identity = source_code_identity(config.source_commit)
-    if config.epochs == 20 and config.lane != "control":
+    reference_only = False
+    reference_prerequisite: dict[str, Any] | None = None
+    if config.reference_decision is not None:
+        if config.lane != "clamp-ste" or config.epochs != 20:
+            raise ValueError("--reference-decision is allowed only for clamp-ste 20-epoch runs")
+        if config.five_epoch_decision is not None:
+            raise ValueError("--reference-decision cannot be combined with --five-epoch-decision")
+        reference_prerequisite = verify_reference_prerequisite(
+            config.reference_decision,
+            trusted_source_identity=source_identity,
+        )
+        reference_only = True
+        five_epoch_prerequisite = None
+    elif config.epochs == 20 and config.lane != "control":
         if config.five_epoch_decision is None:
             raise ValueError(f"Stage C {config.lane} 20-epoch run requires --five-epoch-decision")
         five_epoch_prerequisite = verify_five_epoch_prerequisite(
@@ -2975,6 +3295,8 @@ def run_stage_c(
         "source_checkpoint": {"path": str(model_path), "sha256": OFFICIAL_PT_SHA256},
         "environment": environment,
         "five_epoch_prerequisite": five_epoch_prerequisite,
+        "reference_prerequisite": reference_prerequisite,
+        "reference_only": reference_only,
         "predecessor_decision": predecessor_decision,
         "diagnostic_only": bool(predecessor_decision and predecessor_decision.get("diagnostic_only") is True),
         "source_audit": source_audit,
@@ -3146,10 +3468,16 @@ def build_parser() -> argparse.ArgumentParser:
         help="Required recomputable failed predecessor decision for metric-loss and range-penalty lanes.",
     )
     parser.add_argument("--source-commit", required=True, help="Full immutable local Git commit for this source copy.")
-    parser.add_argument(
+    authority_group = parser.add_mutually_exclusive_group()
+    authority_group.add_argument(
         "--five-epoch-decision",
         type=Path,
         help="Required recomputable matched 5-epoch decision for a non-control 20-epoch lane.",
+    )
+    authority_group.add_argument(
+        "--reference-decision",
+        type=Path,
+        help="Failed-but-eligible C1-5 decision authorizing a reference-only C1-20 run.",
     )
     return parser
 
@@ -3167,6 +3495,7 @@ def main(argv: list[str] | None = None) -> None:
             epochs=args.epochs,
             five_epoch_decision=args.five_epoch_decision,
             predecessor_decision=args.predecessor_decision,
+            reference_decision=args.reference_decision,
         )
     )
     print(json.dumps(_jsonable(result), indent=2, sort_keys=True))
