@@ -28,6 +28,7 @@ from PIL import Image
 from ultralytics.models.yolo.depth.train import DepthTrainer
 from ultralytics.models.yolo.detect.train import DetectionTrainer
 from ultralytics.utils import DEFAULT_CFG, colorstr
+from ultralytics.utils.loss import DepthLoss26
 from ultralytics.utils.torch_utils import unwrap_model
 
 from .checkpoint import inspect_checkpoint
@@ -49,7 +50,10 @@ STAGE_C_EPOCH_CHOICES = (5, 20)
 STAGE_C_BATCH = 8
 STAGE_C_NBS = 8
 STAGE_C_SEED = 42
-STAGE_C_LANES = ("control", "clamp-ste")
+STAGE_C_LANES = ("control", "clamp-ste", "metric-loss", "range-penalty")
+STAGE_C_STE_LANES = frozenset({"clamp-ste", "metric-loss", "range-penalty"})
+STAGE_C_METRIC_LANES = frozenset({"metric-loss", "range-penalty"})
+STAGE_C_HEAD_HW = (NATIVE_HW[0] // 4, NATIVE_HW[1] // 4)
 
 SOURCE_DATA_YAML_SHA256 = "e57efef42c12b68bce6f30c8cdf20198607575f9bbd7c9f574993fcdf0bad6a8"
 SOURCE_TRAIN_LIST_SHA256 = "ab6d766b9e5a5a9a28baeb611efecab5da8e4d34fe50887021f33bce83a6e7ab"
@@ -59,6 +63,12 @@ SOURCE_TRAIN_MEMBERSHIP_SHA256 = "26911f570b828ca976b8071d0088bb22193d30f9445f60
 SOURCE_VAL_MEMBERSHIP_SHA256 = "fa62763470ef6051bc9b37df5ef4a3bb87471fcdd78d16fb1e6f59ee352ef549"
 OFFICIAL_PT_SHA256 = "befed1b8561d8b2eaa66274b070cdfc9c44853bda6d6d62a04759f9383af74e9"
 UPSTREAM_DEPTH_FORWARD_SHA256 = "300a98f15f4a75c167be9f3489f3a09b412ee674346fb1986306dfdc8140f659"
+UPSTREAM_DEPTH_LOSS_SHA256 = "934817ba0a76610802919990864a8c87fbe4e6e1e453cd25bcbd6adb1bf9ac17"
+METRIC_SMOOTH_L1_BETA_M = 1.0
+METRIC_SMOOTH_L1_WEIGHT = 1.0
+RANGE_PENALTY_MAX_DEPTH_M = 8.0
+RANGE_PENALTY_LOG_THRESHOLD = math.log(RANGE_PENALTY_MAX_DEPTH_M)
+RANGE_PENALTY_WEIGHT = 1.0
 
 SOURCE_IDENTITY_PATHS = (
     "run_stage_c.py",
@@ -116,6 +126,8 @@ class RunConfig:
     lane: str
     source_commit: str
     epochs: int = STAGE_C_EPOCHS
+    five_epoch_decision: Path | None = None
+    predecessor_decision: Path | None = None
 
 
 def _utc_now() -> str:
@@ -286,11 +298,18 @@ def audit_frozen_front_source(data_yaml: str | Path) -> dict[str, Any]:
         if len(set(membership)) != SOURCE_COUNTS[split]:
             raise ValueError(f"resolved front {split} membership is not unique")
         memberships[split] = sorted(membership)
+        membership_sha = _membership_sha256(membership)
+        expected_membership_sha = {
+            "train": SOURCE_TRAIN_MEMBERSHIP_SHA256,
+            "val": SOURCE_VAL_MEMBERSHIP_SHA256,
+        }[split]
+        if membership_sha != expected_membership_sha:
+            raise ValueError(f"front {split} resolved membership SHA drift")
         reports[split] = {
             "count": len(membership),
             "list": str(list_path),
             "list_sha256": expected_hashes[split],
-            "membership_sha256": _membership_sha256(membership),
+            "membership_sha256": membership_sha,
             "scene_counts": scene_counts,
             "dataset": metadata,
         }
@@ -329,6 +348,215 @@ def straight_through_clamp(value: torch.Tensor) -> torch.Tensor:
     return _StraightThroughClamp.apply(value)
 
 
+def _upstream_depth_loss_sha256() -> str:
+    return hashlib.sha256(inspect.getsource(DepthLoss26).encode()).hexdigest()
+
+
+def _loss_definition(lane: str) -> dict[str, Any]:
+    if lane not in STAGE_C_LANES:
+        raise ValueError(f"unsupported Stage C lane: {lane}")
+    metric_enabled = lane in STAGE_C_METRIC_LANES
+    range_enabled = lane == "range-penalty"
+    loss_names = ["dlog_loss", "dgrad_loss"]
+    if metric_enabled:
+        loss_names.append("dmetric_loss")
+    if range_enabled:
+        loss_names.append("drange_loss")
+    return {
+        "lane": lane,
+        "criterion": "StageCCumulativeDepthLoss" if metric_enabled else "DepthLoss26",
+        "upstream_depth_loss_sha256": UPSTREAM_DEPTH_LOSS_SHA256,
+        "loss_names": loss_names,
+        "base": {
+            "dlog_weight": 1.0,
+            "dgrad_weight": 0.5,
+            "dlam": 0.0,
+            "interpretation": "log-RMSE plus multi-scale log-gradient loss",
+        },
+        "metric_smooth_l1": {
+            "enabled": metric_enabled,
+            "space": "decoded metres",
+            "beta_m": METRIC_SMOOTH_L1_BETA_M,
+            "weight": METRIC_SMOOTH_L1_WEIGHT,
+            "valid_mask": "gt_depth > 0.001",
+            "resize": "bilinear to GT shape, align_corners=True",
+            "reduction": "mean over valid pixels",
+            "prediction_clipping": False,
+            "extra_target_max_mask": False,
+        },
+        "range_penalty": {
+            "enabled": range_enabled,
+            "space": "raw log depth before clamp and exp",
+            "formula": "mean(relu(raw_log_depth - log(8.0)))",
+            "max_depth_m": RANGE_PENALTY_MAX_DEPTH_M,
+            "log_threshold": RANGE_PENALTY_LOG_THRESHOLD,
+            "weight": RANGE_PENALTY_WEIGHT,
+            "mask": "complete raw head grid",
+            "reduction": "mean over BxCxHxW",
+            "lower_bound_penalty": False,
+            "validation_fallback": "zero only under inference_mode when raw logits are intentionally unavailable",
+        },
+        "batch_scaling": "each unscaled loss item is multiplied exactly once by prediction batch size",
+    }
+
+
+def _prepare_metric_tensors(
+    preds: Mapping[str, torch.Tensor] | torch.Tensor, batch: Mapping[str, torch.Tensor], device: torch.device
+) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+    pred_depth = preds["depth"] if isinstance(preds, Mapping) else preds
+    if not isinstance(pred_depth, torch.Tensor):
+        raise TypeError(f"Stage C depth prediction must be a tensor, got {type(pred_depth).__name__}")
+    if pred_depth.ndim != 4 or pred_depth.shape[1] != 1 or tuple(pred_depth.shape[-2:]) != STAGE_C_HEAD_HW:
+        raise ValueError(
+            "Stage C native depth head shape drift: "
+            f"got {tuple(pred_depth.shape)}, expected (B, 1, {STAGE_C_HEAD_HW[0]}, {STAGE_C_HEAD_HW[1]})"
+        )
+    gt_depth = batch.get("depth")
+    if not isinstance(gt_depth, torch.Tensor):
+        raise TypeError(f"Stage C metric target must be a tensor, got {type(gt_depth).__name__}")
+    gt_depth = gt_depth.to(device)
+    if gt_depth.ndim == 3:
+        gt_depth = gt_depth.unsqueeze(1)
+    if (
+        gt_depth.ndim != 4
+        or gt_depth.shape[0] != pred_depth.shape[0]
+        or gt_depth.shape[1] != 1
+        or tuple(gt_depth.shape[-2:]) != NATIVE_HW
+    ):
+        raise ValueError(
+            "Stage C native metric target shape drift: "
+            f"got {tuple(gt_depth.shape)}, expected ({pred_depth.shape[0]}, 1, {NATIVE_HW[0]}, {NATIVE_HW[1]})"
+        )
+    if gt_depth.shape[-2:] != pred_depth.shape[-2:]:
+        pred_depth = F.interpolate(pred_depth, size=gt_depth.shape[-2:], mode="bilinear", align_corners=True)
+    return pred_depth, gt_depth, gt_depth > 0.001
+
+
+class StageCCumulativeDepthLoss(DepthLoss26):
+    """C2/C3 criterion that retains upstream terms and appends frozen metric terms."""
+
+    def __init__(self, model: torch.nn.Module, lane: str):
+        if lane not in STAGE_C_METRIC_LANES:
+            raise ValueError(f"StageCCumulativeDepthLoss requires a metric lane, got {lane}")
+        actual_sha = _upstream_depth_loss_sha256()
+        if actual_sha != UPSTREAM_DEPTH_LOSS_SHA256:
+            raise RuntimeError(
+                f"Ultralytics DepthLoss26 source drift: got {actual_sha}, expected {UPSTREAM_DEPTH_LOSS_SHA256}"
+            )
+        super().__init__(model)
+        self.stage_c_lane = lane
+        self.loss_names = tuple(_loss_definition(lane)["loss_names"])
+
+    def __call__(
+        self, preds: Mapping[str, torch.Tensor] | torch.Tensor, batch: Mapping[str, torch.Tensor]
+    ) -> tuple[torch.Tensor, dict[str, torch.Tensor]]:
+        base_loss, base_items = super().__call__(preds, batch)
+        pred_depth, gt_depth, valid = _prepare_metric_tensors(preds, batch, self.device)
+        attached_zero = pred_depth.sum() * 0.0
+        if not bool(valid.any().item()):
+            metric_loss = attached_zero
+        else:
+            metric_loss = F.smooth_l1_loss(
+                pred_depth[valid],
+                gt_depth[valid],
+                beta=METRIC_SMOOTH_L1_BETA_M,
+                reduction="mean",
+            )
+        metric_loss = metric_loss * METRIC_SMOOTH_L1_WEIGHT
+        base_vector = base_loss.reshape(-1)
+        if base_vector.numel() == 1:
+            # Upstream returns one attached scalar for the <10-valid-pixel case.
+            base_vector = torch.stack((base_vector[0], base_vector[0]))
+        if base_vector.numel() != 2:
+            raise RuntimeError(f"unexpected upstream DepthLoss26 vector shape: {tuple(base_loss.shape)}")
+        batch_size = int(pred_depth.shape[0])
+        loss_parts = [base_vector, metric_loss.reshape(1) * batch_size]
+        loss_items = dict(base_items)
+        loss_items["dmetric_loss"] = metric_loss.detach()
+        if self.stage_c_lane == "range-penalty":
+            if not isinstance(preds, Mapping) or "raw_log_depth" not in preds:
+                if torch.is_grad_enabled():
+                    raise ValueError("range-penalty requires the repository-owned raw_log_depth training output")
+                # Ultralytics' in-training validator executes the EMA head in eval mode, so it intentionally
+                # receives decoded depth only. Selection uses the separate Stage-A raw evaluator; keep this
+                # bookkeeping entry attached and zero rather than reconstructing raw logits from clamped depth.
+                range_loss = attached_zero
+            else:
+                raw_log_depth = preds["raw_log_depth"]
+                expected_raw_shape = (gt_depth.shape[0], 1, *STAGE_C_HEAD_HW)
+                if not isinstance(raw_log_depth, torch.Tensor) or tuple(raw_log_depth.shape) != expected_raw_shape:
+                    actual_shape = tuple(raw_log_depth.shape) if isinstance(raw_log_depth, torch.Tensor) else None
+                    raise ValueError(
+                        f"range-penalty raw head shape drift: got {actual_shape}, expected {expected_raw_shape}"
+                    )
+                range_loss = (
+                    F.relu(raw_log_depth - RANGE_PENALTY_LOG_THRESHOLD).mean() * RANGE_PENALTY_WEIGHT
+                )
+            loss_parts.append(range_loss.reshape(1) * batch_size)
+            loss_items["drange_loss"] = range_loss.detach()
+        return torch.cat(loss_parts), loss_items
+
+
+def verify_loss_contract(lane: str) -> dict[str, Any]:
+    """Fail closed on vendor drift and record deterministic numeric/gradient probes."""
+    actual_sha = _upstream_depth_loss_sha256()
+    if actual_sha != UPSTREAM_DEPTH_LOSS_SHA256:
+        raise RuntimeError(
+            f"Ultralytics DepthLoss26 source drift: got {actual_sha}, expected {UPSTREAM_DEPTH_LOSS_SHA256}"
+        )
+    residuals = torch.tensor([0.0, 0.5, 1.0, 2.0], dtype=torch.float32)
+    smooth_values = F.smooth_l1_loss(
+        residuals,
+        torch.zeros_like(residuals),
+        beta=METRIC_SMOOTH_L1_BETA_M,
+        reduction="none",
+    )
+    expected_smooth = torch.tensor([0.0, 0.125, 0.5, 1.5], dtype=torch.float32)
+    if not torch.equal(smooth_values, expected_smooth):
+        raise RuntimeError(f"metric SmoothL1 numeric probe drift: {smooth_values.tolist()}")
+    mask_inputs = torch.tensor([0.0, 0.001, 0.0011, 1.0], dtype=torch.float32)
+    mask = mask_inputs > 0.001
+    if mask.tolist() != [False, False, True, True]:
+        raise RuntimeError(f"metric valid-mask probe drift: {mask.tolist()}")
+    saturated_logit = torch.tensor([6.0], dtype=torch.float32, requires_grad=True)
+    saturated_depth = torch.exp(straight_through_clamp(saturated_logit))
+    saturated_metric = F.smooth_l1_loss(
+        saturated_depth,
+        torch.ones_like(saturated_depth),
+        beta=METRIC_SMOOTH_L1_BETA_M,
+        reduction="mean",
+    )
+    saturated_metric.backward()
+    saturated_gradient = float(saturated_logit.grad.item())
+    if not math.isfinite(saturated_gradient) or saturated_gradient <= 0.0:
+        raise RuntimeError(f"metric STE saturation gradient probe drift: {saturated_gradient}")
+    range_logits = torch.tensor(
+        [RANGE_PENALTY_LOG_THRESHOLD - 1.0, RANGE_PENALTY_LOG_THRESHOLD + 1.0],
+        dtype=torch.float32,
+        requires_grad=True,
+    )
+    range_value = F.relu(range_logits - RANGE_PENALTY_LOG_THRESHOLD).mean()
+    range_value.backward()
+    if not torch.equal(range_logits.grad, torch.tensor([0.0, 0.5])):
+        raise RuntimeError(f"range penalty gradient probe drift: {range_logits.grad.tolist()}")
+    return {
+        "definition": _loss_definition(lane),
+        "probes": {
+            "smooth_l1_residuals_m": residuals.tolist(),
+            "smooth_l1_values": smooth_values.tolist(),
+            "valid_mask_inputs_m": mask_inputs.tolist(),
+            "valid_mask": mask.tolist(),
+            "saturated_raw_logit": 6.0,
+            "saturated_decoded_depth_m": float(saturated_depth.detach().item()),
+            "saturated_metric_gradient_nonzero": True,
+            "saturated_metric_gradient": saturated_gradient,
+            "range_probe_logits": range_logits.detach().tolist(),
+            "range_probe_value": float(range_value.detach().item()),
+            "range_probe_gradient": range_logits.grad.detach().tolist(),
+        },
+    }
+
+
 def _depth_forward_clamp_ste(self: Any, x: list[torch.Tensor]) -> dict[str, torch.Tensor] | torch.Tensor:
     """Ultralytics 8.4.130 Depth.forward with only clamp backward changed."""
     feats = [self.proj[i](x[i]) for i in range(self.nl)]
@@ -340,7 +568,7 @@ def _depth_forward_clamp_ste(self: Any, x: list[torch.Tensor]) -> dict[str, torc
     out = self.head(out)
     depth = torch.exp(straight_through_clamp(out))
     if self.training:
-        return {"depth": depth}
+        return {"depth": depth, "raw_log_depth": out}
     depth = depth.pow(self.cal_a) * self.cal_b.exp()
     if self.export:
         depth = F.interpolate(depth, scale_factor=4.0, mode="bilinear", align_corners=False)
@@ -366,7 +594,7 @@ def depth_forward_lane(lane: str) -> Iterator[dict[str, Any]]:
             f"Ultralytics Depth.forward source drift: got {source_sha}, expected {UPSTREAM_DEPTH_FORWARD_SHA256}"
         )
     original = Depth.forward
-    patched = lane == "clamp-ste"
+    patched = lane in STAGE_C_STE_LANES
     if patched:
         Depth.forward = _depth_forward_clamp_ste
     try:
@@ -376,6 +604,7 @@ def depth_forward_lane(lane: str) -> Iterator[dict[str, Any]]:
             "upstream_forward_sha256": source_sha,
             "forward_semantics": "hard clamp [-4,5] then exp",
             "backward_semantics": "identity through clamp" if patched else "official hard-clamp gradient",
+            "training_outputs": ["depth", "raw_log_depth"] if patched else ["depth"],
         }
     finally:
         Depth.forward = original
@@ -423,6 +652,11 @@ def verify_forward_and_gradient_contract(head: torch.nn.Module) -> dict[str, Any
             }
             if not comparisons[mode]["torch_equal"]:
                 raise RuntimeError(f"clamp-STE {mode} forward is not bitwise equal to the official head")
+            if mode == "train":
+                if not isinstance(candidate, Mapping) or set(candidate) != {"depth", "raw_log_depth"}:
+                    raise RuntimeError("clamp-STE training output must expose only depth and raw_log_depth")
+                if not torch.equal(candidate_tensor, torch.exp(candidate["raw_log_depth"].clamp(-4.0, 5.0))):
+                    raise RuntimeError("clamp-STE raw_log_depth does not exactly reconstruct training depth")
     finally:
         head.train(original_training)
         head.export = original_export
@@ -441,6 +675,127 @@ def verify_forward_and_gradient_contract(head: torch.nn.Module) -> dict[str, Any
         "gradient_probe_inputs": [-5.0, 0.0, 6.0],
         "official_gradient": official_gradient,
         "straight_through_gradient": ste_gradient,
+        "ste_training_outputs": ["depth", "raw_log_depth"],
+        "ste_raw_redecode_equal": True,
+    }
+
+
+def _assert_finite_gradients(model: torch.nn.Module) -> None:
+    checked = 0
+    for name, parameter in unwrap_model(model).named_parameters():
+        if parameter.grad is None:
+            continue
+        checked += 1
+        if not bool(torch.isfinite(parameter.grad.detach()).all().item()):
+            raise RuntimeError(f"Stage C gradient is non-finite before optimizer step: {name}")
+    if checked == 0:
+        raise RuntimeError("Stage C optimizer step has no gradients to audit")
+
+
+def _assert_finite_training_state(
+    model: torch.nn.Module,
+    ema_model: torch.nn.Module,
+    optimizer: torch.optim.Optimizer,
+) -> None:
+    for label, module in (("model", model), ("EMA", ema_model)):
+        checked = 0
+        for name, tensor in unwrap_model(module).state_dict().items():
+            if not isinstance(tensor, torch.Tensor) or not tensor.is_floating_point():
+                continue
+            checked += 1
+            if not bool(torch.isfinite(tensor.detach()).all().item()):
+                raise RuntimeError(f"Stage C {label} tensor is non-finite after optimizer step: {name}")
+        if checked == 0:
+            raise RuntimeError(f"Stage C {label} has no floating tensors to audit")
+    optimizer_checked = 0
+    for state_index, state in optimizer.state_dict().get("state", {}).items():
+        for name, tensor in state.items():
+            if not isinstance(tensor, torch.Tensor) or not tensor.is_floating_point():
+                continue
+            optimizer_checked += 1
+            if not bool(torch.isfinite(tensor.detach()).all().item()):
+                raise RuntimeError(f"Stage C optimizer tensor is non-finite after step: {state_index}/{name}")
+    if optimizer_checked == 0:
+        raise RuntimeError("Stage C optimizer has no populated floating state to audit")
+
+
+def _audit_checkpoint_serialization_state(
+    model: torch.nn.Module,
+    ema_model: torch.nn.Module,
+    optimizer: torch.optim.Optimizer,
+) -> dict[str, Any]:
+    """Prove the upstream checkpoint repair and FP16 overflow paths will be no-ops."""
+    fp16_max = float(torch.finfo(torch.float16).max)
+
+    def audit_module(label: str, module: torch.nn.Module) -> dict[str, Any]:
+        floating_count = 0
+        element_count = 0
+        max_abs = 0.0
+        for name, tensor in unwrap_model(module).state_dict().items():
+            if not isinstance(tensor, torch.Tensor) or not tensor.is_floating_point():
+                continue
+            floating_count += 1
+            element_count += tensor.numel()
+            detached = tensor.detach()
+            if not bool(torch.isfinite(detached).all().item()):
+                raise RuntimeError(f"Stage C {label} tensor is non-finite before checkpoint serialization: {name}")
+            tensor_max = float(detached.abs().max().item()) if detached.numel() else 0.0
+            max_abs = max(max_abs, tensor_max)
+            if tensor_max > fp16_max:
+                raise RuntimeError(
+                    f"Stage C {label} tensor exceeds FP16 checkpoint range before serialization: "
+                    f"{name} max_abs={tensor_max}"
+                )
+        if floating_count == 0:
+            raise RuntimeError(f"Stage C {label} has no floating tensors to audit")
+        return {
+            "floating_tensor_count": floating_count,
+            "element_count": element_count,
+            "max_abs": max_abs,
+            "finite": True,
+            "fp16_representable": True,
+        }
+
+    optimizer_floating_count = 0
+    optimizer_fp16_count = 0
+    optimizer_element_count = 0
+    optimizer_max_abs = 0.0
+    for state_index, state in optimizer.state_dict().get("state", {}).items():
+        for name, tensor in state.items():
+            if not isinstance(tensor, torch.Tensor) or not tensor.is_floating_point():
+                continue
+            optimizer_floating_count += 1
+            optimizer_element_count += tensor.numel()
+            detached = tensor.detach()
+            if not bool(torch.isfinite(detached).all().item()):
+                raise RuntimeError(
+                    f"Stage C optimizer tensor is non-finite before checkpoint serialization: {state_index}/{name}"
+                )
+            tensor_max = float(detached.abs().max().item()) if detached.numel() else 0.0
+            optimizer_max_abs = max(optimizer_max_abs, tensor_max)
+            converted_to_fp16 = tensor.dtype == torch.float32 and name not in {"step", "exp_avg_sq"}
+            if converted_to_fp16:
+                optimizer_fp16_count += 1
+                if tensor_max > fp16_max:
+                    raise RuntimeError(
+                        "Stage C optimizer tensor exceeds FP16 checkpoint range before serialization: "
+                        f"{state_index}/{name} max_abs={tensor_max}"
+                    )
+    if optimizer_floating_count == 0 or optimizer_fp16_count == 0:
+        raise RuntimeError("Stage C optimizer has no populated floating FP16 checkpoint state to audit")
+    return {
+        "fp16_max": fp16_max,
+        "model": audit_module("model", model),
+        "ema": audit_module("EMA", ema_model),
+        "optimizer": {
+            "floating_tensor_count": optimizer_floating_count,
+            "fp16_converted_tensor_count": optimizer_fp16_count,
+            "element_count": optimizer_element_count,
+            "max_abs": optimizer_max_abs,
+            "finite": True,
+            "fp16_representable": True,
+        },
+        "upstream_repair_required": False,
     }
 
 
@@ -460,6 +815,8 @@ class StageCTrainer(DepthTrainer):
         self.optimizer_update_count = 0
         self.epoch_records: list[dict[str, Any]] = []
         self.loader_audit: dict[str, Any] = {}
+        self.criterion_audit: dict[str, Any] = {}
+        self._criterion_verified = False
         super().__init__(cfg=cfg, overrides=custom, _callbacks=_callbacks)
         if self.ddp:
             raise ValueError("Stage C requires one process and forbids DDP")
@@ -468,6 +825,33 @@ class StageCTrainer(DepthTrainer):
         if self.stage_c_epochs not in STAGE_C_EPOCH_CHOICES:
             raise ValueError(f"invalid Stage C epoch count: {self.stage_c_epochs}")
         self.stage_c_cache_dir.mkdir(parents=True, exist_ok=True)
+
+    def set_model_attributes(self) -> None:
+        super().set_model_attributes()
+        model = unwrap_model(self.model)
+        model.criterion = None
+        if self.stage_c_lane in STAGE_C_METRIC_LANES:
+            model.criterion = StageCCumulativeDepthLoss(model, self.stage_c_lane)
+
+    def _assert_criterion_contract(self) -> None:
+        if self._criterion_verified:
+            return
+        criterion = getattr(unwrap_model(self.model), "criterion", None)
+        if self.stage_c_lane in STAGE_C_METRIC_LANES:
+            if not isinstance(criterion, StageCCumulativeDepthLoss) or criterion.stage_c_lane != self.stage_c_lane:
+                raise RuntimeError(f"Stage C {self.stage_c_lane} custom criterion was not installed")
+        elif type(criterion) is not DepthLoss26:
+            raise RuntimeError(f"Stage C {self.stage_c_lane} must use the exact upstream DepthLoss26 criterion")
+        expected_names = tuple(_loss_definition(self.stage_c_lane)["loss_names"])
+        if tuple(getattr(criterion, "loss_names", ())) != expected_names:
+            raise RuntimeError(f"Stage C {self.stage_c_lane} criterion loss-name drift")
+        self.criterion_audit = {
+            "class": type(criterion).__name__,
+            "loss_names": list(expected_names),
+            "stage_c_lane": getattr(criterion, "stage_c_lane", None),
+            "verified": True,
+        }
+        self._criterion_verified = True
 
     def build_dataset(self, img_path: str, mode: str = "train", batch: int | None = None):
         if mode not in {"train", "val"}:
@@ -542,12 +926,15 @@ class StageCTrainer(DepthTrainer):
     def optimizer_step(self) -> None:
         if self.loss is None or not bool(self.loss.detach().isfinite().all().item()):
             raise RuntimeError("non-finite Stage C loss is fatal")
+        self._assert_criterion_contract()
         if self.ema is None:
             raise RuntimeError("Stage C EMA is missing")
         before = int(self.ema.updates)
         if before != self.optimizer_update_count:
             raise RuntimeError(f"optimizer/EMA drift before update: {self.optimizer_update_count}/{before}")
+        _assert_finite_gradients(self.model)
         super().optimizer_step()
+        _assert_finite_training_state(self.model, self.ema.ema, self.optimizer)
         after = int(self.ema.updates)
         if after != before + 1:
             raise RuntimeError(f"EMA did not advance exactly once: {before}->{after}")
@@ -571,6 +958,7 @@ class StageCTrainer(DepthTrainer):
                 f"Stage C epoch/update drift: epoch={self.epoch} expected={expected_updates} "
                 f"optimizer={self.optimizer_update_count} ema={int(self.ema.updates)}"
             )
+        serialization_audit = _audit_checkpoint_serialization_state(self.model, self.ema.ema, self.optimizer)
         saved = super().save_model()
         epoch_path = self.wdir / f"epoch{self.epoch}.pt"
         if not epoch_path.is_file():
@@ -580,6 +968,7 @@ class StageCTrainer(DepthTrainer):
                 "epoch_zero_based": self.epoch,
                 "optimizer_updates": self.optimizer_update_count,
                 "ema_updates": int(self.ema.updates),
+                "serialization_audit": serialization_audit,
                 "path": str(epoch_path),
                 "sha256": sha256_file(epoch_path),
             }
@@ -670,6 +1059,8 @@ def training_overrides(config: RunConfig, source_audit: Mapping[str, Any]) -> di
     device = str(config.device).strip()
     if not device or "," in device:
         raise ValueError("Stage C requires one explicit device and forbids DDP syntax")
+    if device != "0":
+        raise ValueError(f"Stage C requires frozen CUDA device 0, got {device!r}")
     if config.lane not in STAGE_C_LANES:
         raise ValueError(f"unsupported Stage C lane: {config.lane}")
     if config.epochs not in STAGE_C_EPOCH_CHOICES:
@@ -715,6 +1106,8 @@ def _verify_epoch_checkpoint(path: Path, epoch: int, updates_per_epoch: int) -> 
         raise RuntimeError(f"Stage C checkpoint epoch/update drift: {path}")
     if checkpoint.get("optimizer") is None or checkpoint.get("ema") is None:
         raise RuntimeError(f"Stage C checkpoint lacks optimizer/EMA state: {path}")
+    if getattr(checkpoint["ema"], "criterion", None) is not None:
+        raise RuntimeError(f"Stage C checkpoint persisted a training-only criterion: {path}")
     from ultralytics.nn.modules.head import Depth
 
     heads = [module for module in checkpoint["ema"].modules() if isinstance(module, Depth)]
@@ -723,7 +1116,98 @@ def _verify_epoch_checkpoint(path: Path, epoch: int, updates_per_epoch: int) -> 
     report = inspect_checkpoint(path)
     if report["cal_a"] != 1.0 or report["cal_b"] != 0.0:
         raise RuntimeError(f"Stage C checkpoint calibration drift: {path}")
-    return {**report, "updates": expected_updates, "expected_epoch_zero_based": epoch}
+    return {
+        **report,
+        "updates": expected_updates,
+        "expected_epoch_zero_based": epoch,
+        "criterion_none": True,
+        "dynamic_forward_none": True,
+    }
+
+
+def _verify_clean_checkpoint_load(path: Path) -> dict[str, Any]:
+    """Load one checkpoint with site ``.pth`` processing disabled and no repository importer."""
+    site_packages = Path(torch.__file__).resolve().parent.parent
+    program = """
+import importlib.util
+import json
+import sys
+
+sys.path.append(sys.argv[2])
+import torch
+if importlib.util.find_spec('tinymonodepth') is not None:
+    raise SystemExit(2)
+checkpoint = torch.load(sys.argv[1], map_location='cpu', weights_only=False)
+ema = checkpoint.get('ema')
+if ema is None or getattr(ema, 'criterion', None) is not None:
+    raise SystemExit(3)
+from ultralytics.nn.modules.head import Depth
+heads = [module for module in ema.modules() if isinstance(module, Depth)]
+if len(heads) != 1 or 'forward' in vars(heads[0]):
+    raise SystemExit(4)
+print(json.dumps({
+    'loaded': True,
+    'criterion_none': True,
+    'dynamic_forward_none': True,
+    'head_count': 1,
+    'repository_importable': False,
+    'site_pth_processed': False,
+}))
+"""
+    completed = subprocess.run(
+        [sys.executable, "-I", "-S", "-c", program, str(path.resolve()), str(site_packages)],
+        check=True,
+        capture_output=True,
+        text=True,
+        cwd="/tmp",
+    )
+    payload = json.loads(completed.stdout)
+    expected = {
+        "loaded": True,
+        "criterion_none": True,
+        "dynamic_forward_none": True,
+        "head_count": 1,
+        "repository_importable": False,
+        "site_pth_processed": False,
+    }
+    if payload != expected:
+        raise RuntimeError(f"Stage C clean checkpoint load proof drift: {payload}")
+    return {**payload, "path": str(path.resolve()), "sha256": sha256_file(path)}
+
+
+def _audit_results_csv(path: Path, lane: str, epochs: int) -> dict[str, Any]:
+    """Bind the complete per-epoch loss history and exact lane-specific loss columns."""
+    if not path.is_file():
+        raise FileNotFoundError(f"Stage C results.csv is missing: {path}")
+    with path.open(newline="", encoding="utf-8") as handle:
+        reader = csv.DictReader(handle)
+        columns = list(reader.fieldnames or [])
+        rows = list(reader)
+    required = [f"train/{name}" for name in _loss_definition(lane)["loss_names"]]
+    custom_columns = {"train/dmetric_loss", "train/drange_loss"}
+    expected_custom = set(required) & custom_columns
+    observed_custom = set(columns) & custom_columns
+    if len(rows) != epochs or not {"epoch", "time", *required}.issubset(columns):
+        raise ValueError(f"Stage C {lane} results.csv row/column drift")
+    if observed_custom != expected_custom:
+        raise ValueError(f"Stage C {lane} custom loss-column drift: {sorted(observed_custom)}")
+    epoch_values = [int(float(row["epoch"])) for row in rows]
+    if epoch_values != list(range(1, epochs + 1)):
+        raise ValueError(f"Stage C {lane} results.csv epoch drift: {epoch_values}")
+    summaries = {}
+    for column in required:
+        values = [float(row[column]) for row in rows]
+        if not all(math.isfinite(value) for value in values):
+            raise ValueError(f"Stage C {lane} results.csv non-finite values in {column}")
+        summaries[column] = {"first": values[0], "last": values[-1], "min": min(values), "max": max(values)}
+    return {
+        "path": str(path.resolve()),
+        "sha256": sha256_file(path),
+        "row_count": len(rows),
+        "columns": columns,
+        "required_loss_columns": required,
+        "loss_summaries": summaries,
+    }
 
 
 def _curve_row(epoch: int, updates: int, checkpoint: Path, report: Mapping[str, Any]) -> dict[str, Any]:
@@ -745,6 +1229,7 @@ def _curve_row(epoch: int, updates: int, checkpoint: Path, report: Mapping[str, 
             "scale_ratio": scene_raw["scale_ratio"],
             "pred_gt_8m_fraction": scene_tails["gt_8m"],
             "true_head_ge_5_count": scene_head["ge_5_count"],
+            "true_head_finite_count": scene_head["finite_count"],
             "true_head_total_count": scene_head["total_count"],
         }
     return {
@@ -764,6 +1249,7 @@ def _curve_row(epoch: int, updates: int, checkpoint: Path, report: Mapping[str, 
         "pred_gt_20m_fraction": tails["gt_20m"],
         "pred_gt_100m_fraction": tails["gt_100m"],
         "true_head_ge_5_count": head["ge_5_count"],
+        "true_head_finite_count": head["finite_count"],
         "true_head_total_count": head["total_count"],
         "true_head_ge_5_fraction": head["ge_5_fraction"],
         "border32_sae_contribution": border32["sae_contribution"],
@@ -788,8 +1274,34 @@ def _validated_gate_rows(
             raise ValueError(f"Stage C epoch {epoch} validation count drift")
         if int(row["pixel_count"]) != SOURCE_VALID_PIXEL_COUNT:
             raise ValueError(f"Stage C epoch {epoch} valid-pixel count drift")
-        if int(row["true_head_total_count"]) != SOURCE_TRUE_HEAD_TOTAL_COUNT:
+        head_total = int(row["true_head_total_count"])
+        head_finite = int(row["true_head_finite_count"])
+        head_ge_5 = int(row["true_head_ge_5_count"])
+        if head_total != SOURCE_TRUE_HEAD_TOTAL_COUNT:
             raise ValueError(f"Stage C epoch {epoch} true-head denominator drift")
+        if head_finite != head_total:
+            raise ValueError(f"Stage C epoch {epoch} true-head non-finite logits: {head_finite}/{head_total}")
+        if head_ge_5 < 0 or head_ge_5 > head_finite:
+            raise ValueError(f"Stage C epoch {epoch} true-head saturation count drift")
+        scenes = row.get("per_scene")
+        if not isinstance(scenes, Mapping) or set(scenes) != set(SOURCE_SCENE_COUNTS["val"]):
+            raise ValueError(f"Stage C epoch {epoch} true-head scene set drift")
+        scene_total_sum = 0
+        scene_finite_sum = 0
+        for scene, image_count in SOURCE_SCENE_COUNTS["val"].items():
+            scene_report = scenes[scene]
+            expected_total = image_count * STAGE_C_HEAD_HW[0] * STAGE_C_HEAD_HW[1]
+            if not isinstance(scene_report, Mapping):
+                raise ValueError(f"Stage C epoch {epoch} true-head scene report drift: {scene}")
+            scene_total = int(scene_report.get("true_head_total_count", -1))
+            scene_finite = int(scene_report.get("true_head_finite_count", -1))
+            scene_ge_5 = int(scene_report.get("true_head_ge_5_count", -1))
+            if scene_total != expected_total or scene_finite != scene_total or not 0 <= scene_ge_5 <= scene_finite:
+                raise ValueError(f"Stage C epoch {epoch} true-head scene finite/count drift: {scene}")
+            scene_total_sum += scene_total
+            scene_finite_sum += scene_finite
+        if (scene_total_sum, scene_finite_sum) != (head_total, head_finite):
+            raise ValueError(f"Stage C epoch {epoch} true-head scene/global finite aggregation drift")
     return by_epoch
 
 
@@ -944,9 +1456,9 @@ def _validate_source_audit(manifest: Mapping[str, Any], expected_lane: str) -> N
             raise ValueError(f"Stage C {expected_lane} {split} split identity drift")
 
 
-def _validate_effective_overrides(manifest: Mapping[str, Any], expected_lane: str) -> None:
+def _validate_effective_overrides(manifest: Mapping[str, Any], expected_lane: str, epochs: int = 20) -> None:
     overrides = manifest.get("effective_overrides", {})
-    static = _frozen_training_override_values(20)
+    static = _frozen_training_override_values(epochs)
     dynamic_keys = {
         "data",
         "device",
@@ -976,20 +1488,20 @@ def _validate_effective_overrides(manifest: Mapping[str, Any], expected_lane: st
         or overrides.get("_stage_c_membership")
         != {"train": SOURCE_TRAIN_MEMBERSHIP_SHA256, "val": SOURCE_VAL_MEMBERSHIP_SHA256}
         or overrides.get("_stage_c_lane") != expected_lane
-        or overrides.get("_stage_c_epochs") != 20
+        or overrides.get("_stage_c_epochs") != epochs
     ):
         raise ValueError(f"Stage C {expected_lane} dynamic override drift")
 
 
 def _validate_forward_contracts(manifest: Mapping[str, Any], expected_lane: str) -> None:
+    patched = expected_lane in STAGE_C_STE_LANES
     expected_lane_contract = {
         "lane": expected_lane,
-        "patched": expected_lane == "clamp-ste",
+        "patched": patched,
         "upstream_forward_sha256": UPSTREAM_DEPTH_FORWARD_SHA256,
         "forward_semantics": "hard clamp [-4,5] then exp",
-        "backward_semantics": (
-            "identity through clamp" if expected_lane == "clamp-ste" else "official hard-clamp gradient"
-        ),
+        "backward_semantics": "identity through clamp" if patched else "official hard-clamp gradient",
+        "training_outputs": ["depth", "raw_log_depth"] if patched else ["depth"],
     }
     if manifest.get("lane_contract") != expected_lane_contract:
         raise ValueError(f"Stage C {expected_lane} lane execution contract drift")
@@ -999,6 +1511,8 @@ def _validate_forward_contracts(manifest: Mapping[str, Any], expected_lane: str)
         "gradient_probe_inputs": [-5.0, 0.0, 6.0],
         "official_gradient": [0.0, 1.0, 0.0],
         "straight_through_gradient": [1.0, 1.0, 1.0],
+        "ste_training_outputs": ["depth", "raw_log_depth"],
+        "ste_raw_redecode_equal": True,
     }
     if {key: forward.get(key) for key in expected_probe} != expected_probe:
         raise ValueError(f"Stage C {expected_lane} gradient proof drift")
@@ -1008,6 +1522,12 @@ def _validate_forward_contracts(manifest: Mapping[str, Any], expected_lane: str)
     expected_comparison = {"torch_equal": True, "max_abs_diff": 0.0, "shape": [1, 1, 88, 160]}
     if any(comparisons[mode] != expected_comparison for mode in ("train", "eval")):
         raise ValueError(f"Stage C {expected_lane} forward equality proof drift")
+
+
+def _validate_loss_contract(manifest: Mapping[str, Any], expected_lane: str) -> None:
+    expected = verify_loss_contract(expected_lane)
+    if manifest.get("loss_contract") != expected:
+        raise ValueError(f"Stage C {expected_lane} loss contract/probe drift")
 
 
 def _matched_manifest_fingerprint(manifest: Mapping[str, Any]) -> dict[str, Any]:
@@ -1064,31 +1584,112 @@ def _matched_manifest_fingerprint(manifest: Mapping[str, Any]) -> dict[str, Any]
             )
         },
         "forward_gradient_contract": manifest.get("forward_gradient_contract"),
+        "loss_contract_probes": manifest.get("loss_contract", {}).get("probes"),
     }
 
 
-def _validate_twenty_epoch_manifest(
+def _validate_run_manifest(
     manifest: Mapping[str, Any],
     curve: Mapping[str, Any],
     expected_lane: str,
     trusted_source_identity: Mapping[str, Any],
-) -> None:
+    epochs: int,
+    *,
+    _decision_stack: frozenset[str] | None = None,
+) -> dict[str, Any]:
+    if epochs not in STAGE_C_EPOCH_CHOICES:
+        raise ValueError(f"unsupported Stage C validation epoch count: {epochs}")
     _validate_source_identity(manifest, expected_lane, trusted_source_identity)
     _validate_environment(manifest, expected_lane)
     _validate_source_audit(manifest, expected_lane)
-    _validate_effective_overrides(manifest, expected_lane)
+    _validate_effective_overrides(manifest, expected_lane, epochs)
     _validate_forward_contracts(manifest, expected_lane)
+    _validate_loss_contract(manifest, expected_lane)
+
+    decision_stack = _decision_stack or frozenset()
+    prerequisite = manifest.get("five_epoch_prerequisite")
+    verified_prerequisite: dict[str, Any] | None = None
+    requires_prerequisite = epochs == 20 and expected_lane != "control"
+    if requires_prerequisite:
+        expected_keys = {
+            "path",
+            "sha256",
+            "candidate_lane",
+            "predecessor_lane",
+            "source_commit",
+            "passed",
+            "advance_to_20_epochs",
+        }
+        if (
+            not isinstance(prerequisite, Mapping)
+            or set(prerequisite) != expected_keys
+            or not isinstance(prerequisite.get("path"), str)
+            or not _is_sha256(prerequisite.get("sha256"))
+            or prerequisite.get("candidate_lane") != expected_lane
+            or prerequisite.get("predecessor_lane") != STAGE_C_PREDECESSOR[expected_lane]
+            or prerequisite.get("source_commit") != manifest["source_code"]["commit"]
+            or prerequisite.get("passed") is not True
+            or prerequisite.get("advance_to_20_epochs") is not True
+        ):
+            raise ValueError(f"Stage C {expected_lane} 5-epoch prerequisite drift")
+        verified_prerequisite = verify_five_epoch_prerequisite(
+            prerequisite["path"],
+            candidate_lane=expected_lane,
+            trusted_source_identity=trusted_source_identity,
+            _decision_stack=decision_stack,
+        )
+        if dict(prerequisite) != verified_prerequisite:
+            raise ValueError(f"Stage C {expected_lane} 5-epoch prerequisite content drift")
+    elif prerequisite is not None:
+        raise ValueError(f"Stage C {expected_lane} has an unexpected 5-epoch prerequisite")
+
+    predecessor = manifest.get("predecessor_decision")
+    verified_predecessor: dict[str, Any] | None = None
+    requires_predecessor = expected_lane in {"metric-loss", "range-penalty"}
+    if requires_predecessor:
+        if not isinstance(predecessor, Mapping):
+            raise ValueError(f"Stage C {expected_lane} predecessor decision is missing")
+        verified_predecessor = verify_predecessor_decision(
+            predecessor.get("path", ""),
+            current_lane=expected_lane,
+            current_epochs=epochs,
+            trusted_source_identity=trusted_source_identity,
+            _decision_stack=decision_stack,
+        )
+        if dict(predecessor) != verified_predecessor:
+            raise ValueError(f"Stage C {expected_lane} predecessor decision content drift")
+        if epochs == 20 and verified_predecessor.get("diagnostic_only") is True:
+            raise ValueError(f"Stage C {expected_lane} 20-epoch run cannot use diagnostic-only predecessor")
+    elif predecessor is not None:
+        raise ValueError(f"Stage C {expected_lane} has an unexpected predecessor decision")
+
+    expected_diagnostic_only = bool(
+        expected_lane == "range-penalty"
+        and epochs == 5
+        and verified_predecessor is not None
+        and verified_predecessor.get("diagnostic_only") is True
+    )
+    # Every completed run must carry the derived marker explicitly.  Treating
+    # a missing field as ``False`` would let an older/hand-written manifest
+    # masquerade as a non-diagnostic lane and bypass the revision-6 lineage
+    # state machine.
+    if (
+        "diagnostic_only" not in manifest
+        or not isinstance(manifest.get("diagnostic_only"), bool)
+        or manifest["diagnostic_only"] is not expected_diagnostic_only
+    ):
+        raise ValueError(f"Stage C {expected_lane} diagnostic-only marker drift")
 
     training = manifest.get("training_contract", {})
     expected_updates_per_epoch = math.ceil(SOURCE_COUNTS["train"] / STAGE_C_BATCH)
-    expected_updates = 20 * expected_updates_per_epoch
+    expected_updates = epochs * expected_updates_per_epoch
     expected_training = {
         "lane": expected_lane,
         "native_hw": list(NATIVE_HW),
         "train_rows": SOURCE_COUNTS["train"],
         "val_rows": SOURCE_COUNTS["val"],
         "test_split_opened": False,
-        "epochs": 20,
+        "epochs": epochs,
         "batch": STAGE_C_BATCH,
         "nbs": STAGE_C_NBS,
         "accumulate": 1,
@@ -1099,7 +1700,7 @@ def _validate_twenty_epoch_manifest(
         "nan_recovery": False,
     }
     if training != expected_training:
-        raise ValueError(f"Stage C {expected_lane} 20-epoch training contract drift")
+        raise ValueError(f"Stage C {expected_lane} {epochs}-epoch training contract drift")
     source_checkpoint = manifest.get("source_checkpoint", {})
     if (
         source_checkpoint.get("sha256") != OFFICIAL_PT_SHA256
@@ -1147,12 +1748,20 @@ def _validate_twenty_epoch_manifest(
 
     trainer = manifest.get("trainer", {})
     if (
-        int(trainer.get("epoch_zero_based", -1)) != 19
+        int(trainer.get("epoch_zero_based", -1)) != epochs - 1
         or int(trainer.get("pipeline_build_count", -1)) != 1
         or int(trainer.get("optimizer_updates", -1)) != expected_updates
         or int(trainer.get("ema_updates", -1)) != expected_updates
     ):
         raise ValueError(f"Stage C {expected_lane} trainer completion drift")
+    expected_criterion = {
+        "class": "StageCCumulativeDepthLoss" if expected_lane in STAGE_C_METRIC_LANES else "DepthLoss26",
+        "loss_names": _loss_definition(expected_lane)["loss_names"],
+        "stage_c_lane": expected_lane if expected_lane in STAGE_C_METRIC_LANES else None,
+        "verified": True,
+    }
+    if trainer.get("criterion_audit") != expected_criterion:
+        raise ValueError(f"Stage C {expected_lane} criterion audit drift")
 
     loader_audit = trainer.get("loader_audit")
     if not isinstance(loader_audit, Mapping) or set(loader_audit) != {"train", "val"}:
@@ -1183,19 +1792,19 @@ def _validate_twenty_epoch_manifest(
     rows = curve.get("rows", [])
     if (
         not isinstance(checkpoints, list)
-        or len(checkpoints) != 20
+        or len(checkpoints) != epochs
         or not all(isinstance(item, Mapping) for item in checkpoints)
         or not isinstance(epoch_records, list)
-        or len(epoch_records) != 20
+        or len(epoch_records) != epochs
         or not all(isinstance(item, Mapping) for item in epoch_records)
         or not isinstance(rows, list)
-        or len(rows) != 20
+        or len(rows) != epochs
         or not all(isinstance(item, Mapping) for item in rows)
     ):
         raise ValueError(f"Stage C {expected_lane} checkpoint set drift")
-    frozen_checkpoint_args = _frozen_training_override_values(20)
+    frozen_checkpoint_args = _frozen_training_override_values(epochs)
     overrides = manifest["effective_overrides"]
-    for epoch in range(20):
+    for epoch in range(epochs):
         expected_epoch_updates = (epoch + 1) * expected_updates_per_epoch
         checkpoint = checkpoints[epoch]
         record = epoch_records[epoch]
@@ -1209,6 +1818,8 @@ def _validate_twenty_epoch_manifest(
             or checkpoint.get("task") != "depth"
             or checkpoint.get("cal_a") != 1.0
             or checkpoint.get("cal_b") != 0.0
+            or checkpoint.get("criterion_none") is not True
+            or checkpoint.get("dynamic_forward_none") is not True
             or checkpoint.get("ultralytics_version") != "8.4.130"
             or int(checkpoint.get("size_bytes", 0)) <= 0
             or not isinstance(checkpoint_path, str)
@@ -1224,6 +1835,39 @@ def _validate_twenty_epoch_manifest(
             or checkpoint_args.get("name") != "train"
         ):
             raise ValueError(f"Stage C {expected_lane} checkpoint {epoch} train args drift")
+        serialization_audit = record.get("serialization_audit")
+        if (
+            not isinstance(serialization_audit, Mapping)
+            or set(serialization_audit) != {"fp16_max", "model", "ema", "optimizer", "upstream_repair_required"}
+            or float(serialization_audit.get("fp16_max", 0.0)) != float(torch.finfo(torch.float16).max)
+            or serialization_audit.get("upstream_repair_required") is not False
+        ):
+            raise ValueError(f"Stage C {expected_lane} checkpoint serialization audit {epoch} drift")
+        for state_name in ("model", "ema", "optimizer"):
+            state_audit = serialization_audit.get(state_name)
+            required_keys = {
+                "floating_tensor_count",
+                "element_count",
+                "max_abs",
+                "finite",
+                "fp16_representable",
+            }
+            if state_name == "optimizer":
+                required_keys.add("fp16_converted_tensor_count")
+            if (
+                not isinstance(state_audit, Mapping)
+                or set(state_audit) != required_keys
+                or int(state_audit.get("floating_tensor_count", 0)) <= 0
+                or int(state_audit.get("element_count", 0)) <= 0
+                or not isinstance(state_audit.get("max_abs"), (int, float))
+                or not math.isfinite(float(state_audit["max_abs"]))
+                or float(state_audit["max_abs"]) < 0.0
+                or float(state_audit["max_abs"]) > float(torch.finfo(torch.float16).max)
+                or state_audit.get("finite") is not True
+                or state_audit.get("fp16_representable") is not True
+                or (state_name == "optimizer" and int(state_audit.get("fp16_converted_tensor_count", 0)) <= 0)
+            ):
+                raise ValueError(f"Stage C {expected_lane} {state_name} serialization audit {epoch} drift")
         if (
             int(record.get("epoch_zero_based", -1)) != epoch
             or int(record.get("optimizer_updates", -1)) != expected_epoch_updates
@@ -1254,6 +1898,71 @@ def _validate_twenty_epoch_manifest(
             ):
                 raise ValueError(f"Stage C {expected_lane} curve scene drift: epoch={epoch} scene={scene}")
 
+    required_loss_columns = [f"train/{name}" for name in _loss_definition(expected_lane)["loss_names"]]
+    loss_history = manifest.get("loss_history", {})
+    loss_columns = loss_history.get("columns")
+    loss_summaries = loss_history.get("loss_summaries")
+    if (
+        not isinstance(loss_history.get("path"), str)
+        or not _is_sha256(loss_history.get("sha256"))
+        or int(loss_history.get("row_count", -1)) != epochs
+        or not isinstance(loss_columns, list)
+        or not {"epoch", "time", *required_loss_columns}.issubset(loss_columns)
+        or loss_history.get("required_loss_columns") != required_loss_columns
+        or not isinstance(loss_summaries, Mapping)
+        or set(loss_summaries) != set(required_loss_columns)
+    ):
+        raise ValueError(f"Stage C {expected_lane} loss history drift")
+    expected_custom = set(required_loss_columns) & {"train/dmetric_loss", "train/drange_loss"}
+    if set(loss_columns) & {"train/dmetric_loss", "train/drange_loss"} != expected_custom:
+        raise ValueError(f"Stage C {expected_lane} custom loss history drift")
+    for column, summary in loss_summaries.items():
+        if not isinstance(summary, Mapping) or set(summary) != {"first", "last", "min", "max"}:
+            raise ValueError(f"Stage C {expected_lane} {column} loss summary drift")
+        if not all(isinstance(value, (int, float)) and math.isfinite(float(value)) for value in summary.values()):
+            raise ValueError(f"Stage C {expected_lane} {column} loss summary is non-finite")
+    artifacts = manifest.get("artifacts", {})
+    if artifacts.get("results_csv_sha256") != loss_history.get("sha256"):
+        raise ValueError(f"Stage C {expected_lane} results.csv artifact binding drift")
+
+    portability = manifest.get("checkpoint_portability", {})
+    final_checkpoint = checkpoints[-1]
+    expected_portability = {
+        "loaded": True,
+        "criterion_none": True,
+        "dynamic_forward_none": True,
+        "head_count": 1,
+        "repository_importable": False,
+        "site_pth_processed": False,
+        "path": final_checkpoint.get("path"),
+        "sha256": final_checkpoint.get("sha256"),
+    }
+    if portability != expected_portability:
+        raise ValueError(f"Stage C {expected_lane} clean checkpoint portability drift")
+
+    expected_gate = evaluate_five_epoch_gate(rows) if epochs == 5 else evaluate_twenty_epoch_gate(rows)
+    gate_key = "gate5" if epochs == 5 else "gate20_eligibility"
+    gate_artifact_sha_key = f"{gate_key}_json_sha256"
+    if manifest.get(gate_key) != expected_gate:
+        raise ValueError(f"Stage C {expected_lane} embedded {gate_key} drift")
+    if artifacts.get(gate_artifact_sha_key) != _json_payload_sha256(expected_gate):
+        raise ValueError(f"Stage C {expected_lane} {gate_key} artifact binding drift")
+
+    return {
+        "five_epoch_prerequisite": verified_prerequisite,
+        "predecessor_decision": verified_predecessor,
+        "diagnostic_only": expected_diagnostic_only,
+    }
+
+
+def _validate_twenty_epoch_manifest(
+    manifest: Mapping[str, Any],
+    curve: Mapping[str, Any],
+    expected_lane: str,
+    trusted_source_identity: Mapping[str, Any],
+) -> dict[str, Any]:
+    return _validate_run_manifest(manifest, curve, expected_lane, trusted_source_identity, 20)
+
 
 def compare_twenty_epoch_lanes(
     control_manifest: Mapping[str, Any],
@@ -1262,6 +1971,7 @@ def compare_twenty_epoch_lanes(
     candidate_curve: Mapping[str, Any],
     *,
     trusted_source_identity: Mapping[str, Any],
+    _decision_stack: frozenset[str] | None = None,
 ) -> dict[str, Any]:
     """Apply the frozen matched 20-epoch clamp-gradient decision rule."""
     for label, manifest, curve, expected_lane in (
@@ -1276,7 +1986,14 @@ def compare_twenty_epoch_lanes(
             raise ValueError(f"Stage C {label} curve protocol drift")
         if curve.get("lane") != expected_lane or int(curve.get("epochs", -1)) != 20:
             raise ValueError(f"Stage C {label} curve lane/epoch drift")
-        _validate_twenty_epoch_manifest(manifest, curve, expected_lane, trusted_source_identity)
+        _validate_run_manifest(
+            manifest,
+            curve,
+            expected_lane,
+            trusted_source_identity,
+            20,
+            _decision_stack=_decision_stack,
+        )
         expected_curve_sha = manifest.get("artifacts", {}).get("raw_metric_curve_json_sha256")
         actual_curve_sha = _json_payload_sha256(curve)
         if expected_curve_sha != actual_curve_sha:
@@ -1343,8 +2060,8 @@ def compare_twenty_epoch_lanes(
             ),
         }
     checks = {
-        "control_eligibility_passed": bool(control_gate["eligibility_passed"]),
         "candidate_eligibility_passed": bool(candidate_gate["eligibility_passed"]),
+        "aggregate_epe_strictly_improves": float(candidate_final["epe_m"]) < float(control_final["epe_m"]),
         "true_head_saturation_reduction_ge_90pct": saturation_passed,
         "both_scene_epe_strictly_improve": all(
             report["epe_strictly_improved"] for report in scene_comparisons.values()
@@ -1354,12 +2071,8 @@ def compare_twenty_epoch_lanes(
         ),
     }
     passed = all(checks.values())
-    control_eligible = bool(control_gate["eligibility_passed"])
-    if not control_eligible:
-        selected_candidate = None
-        next_lane = None
-        stop_reason = "matched control is ineligible; stop and investigate before another single-variable lane"
-    elif passed:
+    candidate_eligible = bool(candidate_gate["eligibility_passed"])
+    if passed:
         selected_candidate = "clamp-ste"
         next_lane = None
         stop_reason = None
@@ -1394,11 +2107,358 @@ def compare_twenty_epoch_lanes(
             "control_rmse_m": control_final["rmse_m"],
             "candidate_rmse_m": candidate_final["rmse_m"],
         },
+        "reference_eligibility": {
+            "control": bool(control_gate["eligibility_passed"]),
+            "candidate": candidate_eligible,
+        },
         "per_scene": scene_comparisons,
         "selected_candidate": selected_candidate,
         "next_lane": next_lane,
         "stop_reason": stop_reason,
         "matched_fingerprint": control_fingerprint,
+    }
+
+
+STAGE_C_PREDECESSOR = {
+    "clamp-ste": "control",
+    "metric-loss": "clamp-ste",
+    "range-penalty": "metric-loss",
+}
+
+
+def _validated_comparison_run(
+    label: str,
+    manifest: Mapping[str, Any],
+    curve: Mapping[str, Any],
+    lane: str,
+    epochs: int,
+    trusted_source_identity: Mapping[str, Any],
+    *,
+    _decision_stack: frozenset[str] | None = None,
+) -> dict[str, Any]:
+    expected_phase = "five-epoch-early-gate" if epochs == 5 else "twenty-epoch-extension"
+    if manifest.get("status") != "completed" or manifest.get("lane") != lane:
+        raise ValueError(f"Stage C {label} manifest status/lane drift")
+    if manifest.get("phase") != expected_phase:
+        raise ValueError(f"Stage C {label} manifest phase drift")
+    if (
+        curve.get("protocol") != "Stage A raw/native/identity"
+        or curve.get("lane") != lane
+        or int(curve.get("epochs", -1)) != epochs
+    ):
+        raise ValueError(f"Stage C {label} curve protocol/lane/epoch drift")
+    lineage = _validate_run_manifest(
+        manifest,
+        curve,
+        lane,
+        trusted_source_identity,
+        epochs,
+        _decision_stack=_decision_stack,
+    )
+    expected_curve_sha = manifest.get("artifacts", {}).get("raw_metric_curve_json_sha256")
+    actual_curve_sha = _json_payload_sha256(curve)
+    if expected_curve_sha != actual_curve_sha:
+        raise ValueError(
+            f"Stage C {label} curve hash mismatch: expected={expected_curve_sha}, actual={actual_curve_sha}"
+        )
+    gate = evaluate_five_epoch_gate(curve.get("rows", [])) if epochs == 5 else evaluate_twenty_epoch_gate(
+        curve.get("rows", [])
+    )
+    return {
+        "gate": gate,
+        "final": gate["final"],
+        "fingerprint": _matched_manifest_fingerprint(manifest),
+        "lineage": lineage,
+    }
+
+
+def _saturation_comparison(
+    reference: Mapping[str, Any],
+    candidate: Mapping[str, Any],
+    *,
+    minimum_reduction: float | None,
+    require_strict_reduction: bool,
+) -> dict[str, Any]:
+    reference_total = int(reference["true_head_total_count"])
+    candidate_total = int(candidate["true_head_total_count"])
+    if reference_total <= 0 or candidate_total != reference_total:
+        raise ValueError(
+            f"Stage C saturation denominator mismatch: reference={reference_total}, candidate={candidate_total}"
+        )
+    reference_count = int(reference["true_head_ge_5_count"])
+    candidate_count = int(candidate["true_head_ge_5_count"])
+    if min(reference_count, candidate_count) < 0 or max(reference_count, candidate_count) > reference_total:
+        raise ValueError("Stage C saturation counts are outside [0, true_head_total_count]")
+    if reference_count == 0:
+        reduction = None
+        passed = candidate_count == 0
+        mode = "both_zero" if candidate_count == 0 else "reference_zero_candidate_nonzero"
+    else:
+        reduction = 1.0 - candidate_count / reference_count
+        if minimum_reduction is not None:
+            passed = reduction >= minimum_reduction
+        elif require_strict_reduction:
+            passed = candidate_count < reference_count
+        else:
+            passed = True
+        mode = "ratio"
+    return {
+        "denominator": reference_total,
+        "reference_ge_5_count": reference_count,
+        "candidate_ge_5_count": candidate_count,
+        "reduction": reduction,
+        "comparison_mode": mode,
+        "passed": passed,
+    }
+
+
+def _scene_comparisons(
+    reference: Mapping[str, Any], candidate: Mapping[str, Any]
+) -> dict[str, dict[str, Any]]:
+    reference_scenes = reference.get("per_scene", {})
+    candidate_scenes = candidate.get("per_scene", {})
+    if set(reference_scenes) != set(SOURCE_SCENE_COUNTS["val"]) or set(candidate_scenes) != set(reference_scenes):
+        raise ValueError("Stage C matched comparison scene set drift")
+    reports = {}
+    for scene, expected_count in SOURCE_SCENE_COUNTS["val"].items():
+        reference_scene = reference_scenes[scene]
+        candidate_scene = candidate_scenes[scene]
+        if (
+            int(reference_scene["image_count"]) != expected_count
+            or int(candidate_scene["image_count"]) != expected_count
+        ):
+            raise ValueError(f"Stage C matched comparison scene count drift: {scene}")
+        reference_epe = float(reference_scene["epe_m"])
+        candidate_epe = float(candidate_scene["epe_m"])
+        reference_rmse = float(reference_scene["rmse_m"])
+        candidate_rmse = float(candidate_scene["rmse_m"])
+        values = (reference_epe, candidate_epe, reference_rmse, candidate_rmse)
+        if min(values) < 0 or not all(math.isfinite(value) for value in values):
+            raise ValueError(f"Stage C matched comparison has invalid scene metrics: {scene}")
+        reports[scene] = {
+            "image_count": expected_count,
+            "reference_epe_m": reference_epe,
+            "candidate_epe_m": candidate_epe,
+            "epe_strictly_improved": candidate_epe < reference_epe,
+            "epe_nonworse": candidate_epe <= reference_epe,
+            "reference_rmse_m": reference_rmse,
+            "candidate_rmse_m": candidate_rmse,
+            "rmse_ratio": candidate_rmse / reference_rmse if reference_rmse > 0 else None,
+            "rmse_regression_le_10pct": candidate_rmse
+            <= reference_rmse * (1.0 + TWENTY_EPOCH_SCENE_RMSE_REGRESSION_MAX),
+        }
+    return reports
+
+
+def compare_cumulative_candidate_lanes(
+    predecessor_manifest: Mapping[str, Any],
+    predecessor_curve: Mapping[str, Any],
+    candidate_manifest: Mapping[str, Any],
+    candidate_curve: Mapping[str, Any],
+    *,
+    candidate_lane: str,
+    epochs: int,
+    trusted_source_identity: Mapping[str, Any],
+    control_manifest: Mapping[str, Any] | None = None,
+    control_curve: Mapping[str, Any] | None = None,
+    _decision_stack: frozenset[str] | None = None,
+) -> dict[str, Any]:
+    """Compare C1/C2/C3 against its direct predecessor and, at 20 epochs, original control."""
+    if candidate_lane not in STAGE_C_PREDECESSOR:
+        raise ValueError(f"unsupported cumulative Stage C candidate: {candidate_lane}")
+    if epochs not in STAGE_C_EPOCH_CHOICES:
+        raise ValueError(f"unsupported Stage C comparison epoch count: {epochs}")
+    predecessor_lane = STAGE_C_PREDECESSOR[candidate_lane]
+    predecessor = _validated_comparison_run(
+        "predecessor",
+        predecessor_manifest,
+        predecessor_curve,
+        predecessor_lane,
+        epochs,
+        trusted_source_identity,
+        _decision_stack=_decision_stack,
+    )
+    candidate = _validated_comparison_run(
+        "candidate", candidate_manifest, candidate_curve, candidate_lane, epochs, trusted_source_identity
+        , _decision_stack=_decision_stack,
+    )
+    if predecessor["fingerprint"] != candidate["fingerprint"]:
+        raise ValueError("Stage C predecessor/candidate manifests are not matched outside the declared lane")
+
+    predecessor_final = predecessor["final"]
+    candidate_final = candidate["final"]
+    predecessor_scenes = _scene_comparisons(predecessor_final, candidate_final)
+    predecessor_saturation = _saturation_comparison(
+        predecessor_final,
+        candidate_final,
+        minimum_reduction=None,
+        require_strict_reduction=True,
+    )
+    if epochs == 5:
+        predecessor_eligible = bool(predecessor["gate"]["passed"])
+        candidate_eligible = bool(candidate["gate"]["passed"])
+    else:
+        predecessor_eligible = bool(predecessor["gate"]["eligibility_passed"])
+        candidate_eligible = bool(candidate["gate"]["eligibility_passed"])
+
+    predecessor_epe = float(predecessor_final["epe_m"])
+    candidate_epe = float(candidate_final["epe_m"])
+    strict_epe_lane = candidate_lane in {"clamp-ste", "metric-loss"}
+    aggregate_incremental_passed = (
+        candidate_epe < predecessor_epe if strict_epe_lane else candidate_epe <= predecessor_epe
+    )
+    scene_epe_incremental_passed = (
+        all(report["epe_strictly_improved"] for report in predecessor_scenes.values())
+        if strict_epe_lane
+        else True
+    )
+    scene_rmse_incremental_passed = all(
+        report["rmse_regression_le_10pct"] for report in predecessor_scenes.values()
+    )
+    require_incremental_saturation = True
+    incremental_checks = {
+        "candidate_eligibility_passed": candidate_eligible,
+        "aggregate_epe_incremental_rule_passed": aggregate_incremental_passed,
+        "scene_epe_incremental_rule_passed": scene_epe_incremental_passed,
+        "no_predecessor_scene_rmse_regression_gt_10pct": scene_rmse_incremental_passed,
+        "predecessor_saturation_rule_passed": (
+            predecessor_saturation["passed"] if require_incremental_saturation else True
+        ),
+    }
+
+    control_report = None
+    promotion_checks: dict[str, bool] = {}
+    matched_fingerprint = predecessor["fingerprint"]
+    control_eligible = True
+    if epochs == 20:
+        if control_manifest is None or control_curve is None:
+            raise ValueError("Stage C 20-epoch cumulative comparison requires original control")
+        control = _validated_comparison_run(
+            "control", control_manifest, control_curve, "control", epochs, trusted_source_identity,
+            _decision_stack=_decision_stack,
+        )
+        control_eligible = bool(control["gate"]["eligibility_passed"])
+        if control["fingerprint"] != matched_fingerprint:
+            raise ValueError("Stage C original control is not matched to predecessor/candidate")
+        control_scenes = _scene_comparisons(control["final"], candidate_final)
+        control_saturation = _saturation_comparison(
+            control["final"],
+            candidate_final,
+            minimum_reduction=TWENTY_EPOCH_SATURATION_REDUCTION_MIN,
+            require_strict_reduction=False,
+        )
+        promotion_checks = {
+            "control_saturation_reduction_ge_90pct": control_saturation["passed"],
+            "both_control_scene_epe_strictly_improve": all(
+                report["epe_strictly_improved"] for report in control_scenes.values()
+            ),
+            "no_control_scene_rmse_regression_gt_10pct": all(
+                report["rmse_regression_le_10pct"] for report in control_scenes.values()
+            ),
+        }
+        control_report = {
+            "aggregate": {
+                "control_epe_m": control["final"]["epe_m"],
+                "candidate_epe_m": candidate_final["epe_m"],
+                "control_rmse_m": control["final"]["rmse_m"],
+                "candidate_rmse_m": candidate_final["rmse_m"],
+            },
+            "saturation": control_saturation,
+            "per_scene": control_scenes,
+        }
+
+    checks = {**incremental_checks, **promotion_checks}
+    passed = all(checks.values())
+    candidate_lineage = candidate.get("lineage", {})
+    diagnostic_only = bool(candidate_lineage.get("diagnostic_only", False))
+    if candidate_lane == "range-penalty" and epochs == 5:
+        expected_diagnostic_only = bool(
+            candidate_lineage.get("predecessor_decision", {}).get("diagnostic_only") is True
+        )
+        if diagnostic_only != expected_diagnostic_only:
+            raise ValueError("Stage C range-penalty diagnostic-only lineage drift")
+    elif diagnostic_only:
+        raise ValueError("Stage C diagnostic-only marker is only valid for range-penalty 5-epoch runs")
+    if passed and epochs == 20:
+        selected_candidate = candidate_lane
+        next_lane = None
+        next_five_epoch_lane = None
+        stop_reason = None
+    elif passed and not diagnostic_only:
+        selected_candidate = None
+        next_lane = candidate_lane
+        next_five_epoch_lane = None
+        stop_reason = None
+    elif candidate_lane == "clamp-ste":
+        selected_candidate = None
+        next_lane = "metric-loss"
+        next_five_epoch_lane = "metric-loss"
+        stop_reason = None
+    elif candidate_lane == "metric-loss":
+        selected_candidate = None
+        next_lane = "range-penalty"
+        next_five_epoch_lane = "range-penalty"
+        stop_reason = None
+    else:
+        selected_candidate = None
+        next_lane = None
+        next_five_epoch_lane = None
+        stop_reason = (
+            "range-penalty 5-epoch result is diagnostic-only because metric-loss lacked an eligible 20-epoch "
+            "predecessor"
+            if diagnostic_only and passed
+            else "range-penalty is the final Stage C head/loss lane and did not pass"
+        )
+    return {
+        "schema_version": 1,
+        "protocol": f"matched final-epoch{epochs - 1} raw/native/identity cumulative comparison",
+        "epochs": epochs,
+        "predecessor_lane": predecessor_lane,
+        "candidate_lane": candidate_lane,
+        "passed": passed,
+        "checks": checks,
+        "thresholds": {
+            "five_epoch_absolute_baseline": BASELINE if epochs == 5 else None,
+            "twenty_epoch_candidate_epe_max_m": TWENTY_EPOCH_EPE_MAX_M if epochs == 20 else None,
+            "twenty_epoch_candidate_rmse_max_m": TWENTY_EPOCH_RMSE_MAX_M if epochs == 20 else None,
+            "control_saturation_reduction_min": (
+                TWENTY_EPOCH_SATURATION_REDUCTION_MIN if epochs == 20 else None
+            ),
+            "scene_rmse_regression_max": TWENTY_EPOCH_SCENE_RMSE_REGRESSION_MAX,
+            "incremental_epe_rule": "strictly lower" if strict_epe_lane else "not higher",
+            "incremental_scene_epe_rule": (
+                "strictly lower in both scenes" if strict_epe_lane else "not required"
+            ),
+            "incremental_saturation_rule": "strictly lower, or both zero" if require_incremental_saturation else None,
+        },
+        "incremental": {
+            "aggregate": {
+                "predecessor_epe_m": predecessor_final["epe_m"],
+                "candidate_epe_m": candidate_final["epe_m"],
+                "predecessor_rmse_m": predecessor_final["rmse_m"],
+                "candidate_rmse_m": candidate_final["rmse_m"],
+            },
+            "saturation": predecessor_saturation,
+            "per_scene": predecessor_scenes,
+        },
+        "control_promotion": control_report,
+        "reference_eligibility": {
+            "predecessor": predecessor_eligible,
+            "control": control_eligible if epochs == 20 else None,
+            "candidate": candidate_eligible,
+        },
+        # These are copied only after _validate_run_manifest has recursively
+        # recomputed the referenced decision files.  They are part of the
+        # decision core so a later verifier can detect summary tampering.
+        "five_epoch_prerequisite": candidate_lineage.get("five_epoch_prerequisite"),
+        "predecessor_decision": candidate_lineage.get("predecessor_decision"),
+        "selected_candidate": selected_candidate,
+        "advance_to_20_epochs": passed and epochs == 5 and not diagnostic_only,
+        "next_five_epoch_lane": next_five_epoch_lane,
+        "next_lane": next_lane,
+        "stop_reason": stop_reason,
+        "diagnostic_only": diagnostic_only,
+        "matched_fingerprint": matched_fingerprint,
     }
 
 
@@ -1408,14 +2468,25 @@ def write_twenty_epoch_comparison(
     candidate_manifest_path: str | Path,
     candidate_curve_path: str | Path,
     output_path: str | Path,
+    *,
+    five_epoch_decision_path: str | Path | None = None,
 ) -> dict[str, Any]:
-    """Write one fresh, hashed matched-lane decision artifact."""
+    """Write one fresh, hashed matched C1-20 decision artifact.
+
+    The candidate manifest must carry a recursively verifiable C1-5
+    prerequisite.  Callers may also pass that decision explicitly so the
+    top-level artifact records the extra edge; the four-input form remains a
+    valid revision-6 representation because the candidate manifest itself is
+    SHA-bound and recursively checked.
+    """
     inputs = {
         "control_manifest": Path(control_manifest_path).resolve(strict=True),
         "control_curve": Path(control_curve_path).resolve(strict=True),
         "candidate_manifest": Path(candidate_manifest_path).resolve(strict=True),
         "candidate_curve": Path(candidate_curve_path).resolve(strict=True),
     }
+    if five_epoch_decision_path is not None:
+        inputs["five_epoch_decision"] = Path(five_epoch_decision_path).resolve(strict=True)
     destination = Path(output_path).resolve()
     if destination.exists():
         raise FileExistsError(f"Stage C comparison output already exists: {destination}")
@@ -1435,6 +2506,15 @@ def write_twenty_epoch_comparison(
     trusted_source_identity = source_code_identity(
         str(payloads["control_manifest"].get("source_code", {}).get("commit"))
     )
+    if "five_epoch_decision" in inputs:
+        verified_five = verify_five_epoch_prerequisite(
+            inputs["five_epoch_decision"],
+            candidate_lane="clamp-ste",
+            trusted_source_identity=trusted_source_identity,
+        )
+        embedded_five = payloads["candidate_manifest"].get("five_epoch_prerequisite")
+        if embedded_five != verified_five:
+            raise ValueError("Stage C C1-20 candidate five-epoch prerequisite does not match bound decision")
     report = compare_twenty_epoch_lanes(
         payloads["control_manifest"],
         payloads["control_curve"],
@@ -1449,6 +2529,339 @@ def write_twenty_epoch_comparison(
     destination.parent.mkdir(parents=True, exist_ok=True)
     _write_json(destination, report)
     return report
+
+
+def write_cumulative_candidate_comparison(
+    predecessor_manifest_path: str | Path,
+    predecessor_curve_path: str | Path,
+    candidate_manifest_path: str | Path,
+    candidate_curve_path: str | Path,
+    output_path: str | Path,
+    *,
+    candidate_lane: str,
+    epochs: int,
+    control_manifest_path: str | Path | None = None,
+    control_curve_path: str | Path | None = None,
+    predecessor_decision_path: str | Path | None = None,
+    five_epoch_decision_path: str | Path | None = None,
+) -> dict[str, Any]:
+    """Write one fresh cumulative decision with explicit lineage inputs.
+
+    The predecessor decision authorizes the lane transition, while the
+    same-epoch predecessor manifest/curve remains the numerical comparator.
+    A 20-epoch candidate must additionally bind its passed five-epoch decision.
+    """
+    inputs = {
+        "predecessor_manifest": Path(predecessor_manifest_path).resolve(strict=True),
+        "predecessor_curve": Path(predecessor_curve_path).resolve(strict=True),
+        "candidate_manifest": Path(candidate_manifest_path).resolve(strict=True),
+        "candidate_curve": Path(candidate_curve_path).resolve(strict=True),
+    }
+    if epochs == 20:
+        if control_manifest_path is None or control_curve_path is None:
+            raise ValueError("Stage C 20-epoch cumulative writer requires original control paths")
+        inputs["control_manifest"] = Path(control_manifest_path).resolve(strict=True)
+        inputs["control_curve"] = Path(control_curve_path).resolve(strict=True)
+        if five_epoch_decision_path is None:
+            raise ValueError("Stage C 20-epoch cumulative writer requires five_epoch_decision_path")
+        inputs["five_epoch_decision"] = Path(five_epoch_decision_path).resolve(strict=True)
+    elif control_manifest_path is not None or control_curve_path is not None:
+        raise ValueError("Stage C 5-epoch cumulative writer forbids unused control paths")
+    elif five_epoch_decision_path is not None:
+        raise ValueError("Stage C 5-epoch cumulative writer forbids five_epoch_decision_path")
+    if candidate_lane in {"metric-loss", "range-penalty"}:
+        if predecessor_decision_path is None:
+            raise ValueError(f"Stage C {candidate_lane} writer requires predecessor_decision_path")
+        inputs["predecessor_decision"] = Path(predecessor_decision_path).resolve(strict=True)
+    elif predecessor_decision_path is not None:
+        raise ValueError("Stage C clamp-ste writer forbids predecessor_decision_path")
+    destination = Path(output_path).resolve()
+    if destination.exists():
+        raise FileExistsError(f"Stage C comparison output already exists: {destination}")
+    payloads = {name: json.loads(path.read_text(encoding="utf-8")) for name, path in inputs.items()}
+    prefixes = ["predecessor", "candidate", *(("control",) if epochs == 20 else ())]
+    for prefix in prefixes:
+        expected_curve_sha = payloads[f"{prefix}_manifest"].get("artifacts", {}).get(
+            "raw_metric_curve_json_sha256"
+        )
+        actual_curve_sha = sha256_file(inputs[f"{prefix}_curve"])
+        if expected_curve_sha != actual_curve_sha:
+            raise ValueError(
+                f"Stage C {prefix} curve file SHA mismatch: expected={expected_curve_sha}, actual={actual_curve_sha}"
+            )
+    trusted_source_identity = source_code_identity(
+        str(payloads["predecessor_manifest"].get("source_code", {}).get("commit"))
+    )
+    if "predecessor_decision" in inputs:
+        verified_predecessor = verify_predecessor_decision(
+            inputs["predecessor_decision"],
+            current_lane=candidate_lane,
+            current_epochs=epochs,
+            trusted_source_identity=trusted_source_identity,
+        )
+        embedded = payloads["candidate_manifest"].get("predecessor_decision")
+        if embedded != verified_predecessor:
+            raise ValueError("Stage C candidate predecessor decision does not match bound decision file")
+    if "five_epoch_decision" in inputs:
+        verified_five = verify_five_epoch_prerequisite(
+            inputs["five_epoch_decision"],
+            candidate_lane=candidate_lane,
+            trusted_source_identity=trusted_source_identity,
+        )
+        embedded = payloads["candidate_manifest"].get("five_epoch_prerequisite")
+        if embedded != verified_five:
+            raise ValueError("Stage C candidate five-epoch prerequisite does not match bound decision file")
+    report = compare_cumulative_candidate_lanes(
+        payloads["predecessor_manifest"],
+        payloads["predecessor_curve"],
+        payloads["candidate_manifest"],
+        payloads["candidate_curve"],
+        candidate_lane=candidate_lane,
+        epochs=epochs,
+        trusted_source_identity=trusted_source_identity,
+        control_manifest=payloads.get("control_manifest"),
+        control_curve=payloads.get("control_curve"),
+    )
+    report["created_at"] = _utc_now()
+    report["inputs"] = {
+        name: {"path": str(path), "sha256": sha256_file(path)} for name, path in inputs.items()
+    }
+    destination.parent.mkdir(parents=True, exist_ok=True)
+    _write_json(destination, report)
+    return report
+
+
+def _recompute_decision_file(
+    decision_path: str | Path,
+    *,
+    trusted_source_identity: Mapping[str, Any],
+    _decision_stack: frozenset[str] | None = None,
+) -> tuple[Path, dict[str, Any]]:
+    """Reopen every bound input and reproduce a Stage-C decision byte-for-byte in memory."""
+    path = Path(decision_path).resolve(strict=True)
+    path_key = str(path)
+    decision_stack = _decision_stack or frozenset()
+    if path_key in decision_stack:
+        raise ValueError(f"Stage C decision lineage cycle detected at {path}")
+    active_stack = frozenset((*decision_stack, path_key))
+    decision = json.loads(path.read_text(encoding="utf-8"))
+    if not isinstance(decision, Mapping):
+        raise ValueError("Stage C decision must be a JSON object")
+    candidate_lane = decision.get("candidate_lane")
+    epochs = int(decision.get("epochs", 20 if candidate_lane == "clamp-ste" else -1))
+    if candidate_lane not in STAGE_C_PREDECESSOR or epochs not in STAGE_C_EPOCH_CHOICES:
+        raise ValueError("Stage C decision lane/epoch drift")
+    input_records = decision.get("inputs")
+    cumulative_inputs = {
+        "predecessor_manifest",
+        "predecessor_curve",
+        "candidate_manifest",
+        "candidate_curve",
+        *(("control_manifest", "control_curve") if epochs == 20 else ()),
+        *(("predecessor_decision",) if candidate_lane in {"metric-loss", "range-penalty"} else ()),
+        *(("five_epoch_decision",) if epochs == 20 and candidate_lane != "clamp-ste" else ()),
+    }
+    input_names = set(input_records) if isinstance(input_records, Mapping) else set()
+    # C1-20 uses the dedicated control/candidate comparator.  Its candidate
+    # manifest is required to contain the recursively verified C1-5 proof;
+    # an optional top-level five_epoch_decision can additionally bind that
+    # edge.  Keep the original four-input representation for revision-6
+    # artifacts, since the manifest SHA already authenticates the proof.
+    c1_twenty_inputs = {
+        "control_manifest",
+        "control_curve",
+        "candidate_manifest",
+        "candidate_curve",
+        "five_epoch_decision",
+    }
+    is_c1_twenty = candidate_lane == "clamp-ste" and epochs == 20
+    legacy_c1_twenty_inputs = c1_twenty_inputs - {"five_epoch_decision"}
+    if is_c1_twenty and (
+        input_names == legacy_c1_twenty_inputs or input_names == c1_twenty_inputs
+    ):
+        required_inputs = input_names
+    else:
+        required_inputs = cumulative_inputs
+    if not isinstance(input_records, Mapping) or input_names != required_inputs:
+        raise ValueError("Stage C decision input set drift")
+    payloads: dict[str, Any] = {}
+    for name in sorted(required_inputs):
+        record = input_records[name]
+        if not isinstance(record, Mapping) or set(record) != {"path", "sha256"}:
+            raise ValueError(f"Stage C decision {name} identity drift")
+        recorded_path = record.get("path")
+        recorded_sha = record.get("sha256")
+        if not isinstance(recorded_path, str) or not _is_sha256(recorded_sha):
+            raise ValueError(f"Stage C decision {name} identity drift")
+        input_path = Path(recorded_path).resolve(strict=True)
+        if sha256_file(input_path) != recorded_sha:
+            raise ValueError(f"Stage C decision {name} SHA mismatch")
+        payloads[name] = json.loads(input_path.read_text(encoding="utf-8"))
+    # Decision files are first-class inputs.  Recompute each one recursively
+    # before consuming any summary copied into a run manifest.  This also
+    # catches a tampered child or a cycle in the lineage graph.
+    if "predecessor_decision" in input_records:
+        predecessor_summary = verify_predecessor_decision(
+            input_records["predecessor_decision"]["path"],
+            current_lane=candidate_lane,
+            current_epochs=epochs,
+            trusted_source_identity=trusted_source_identity,
+            _decision_stack=active_stack,
+        )
+        candidate_summary = payloads["candidate_manifest"].get("predecessor_decision")
+        if candidate_summary != predecessor_summary:
+            raise ValueError("Stage C decision predecessor summary does not match its bound decision")
+    if "five_epoch_decision" in input_records:
+        five_summary = verify_five_epoch_prerequisite(
+            input_records["five_epoch_decision"]["path"],
+            candidate_lane=candidate_lane,
+            trusted_source_identity=trusted_source_identity,
+            _decision_stack=active_stack,
+        )
+        candidate_summary = payloads["candidate_manifest"].get("five_epoch_prerequisite")
+        if candidate_summary != five_summary:
+            raise ValueError("Stage C decision five-epoch summary does not match its bound decision")
+    if is_c1_twenty:
+        recomputed = compare_twenty_epoch_lanes(
+            payloads["control_manifest"],
+            payloads["control_curve"],
+            payloads["candidate_manifest"],
+            payloads["candidate_curve"],
+            trusted_source_identity=trusted_source_identity,
+            _decision_stack=active_stack,
+        )
+    else:
+        recomputed = compare_cumulative_candidate_lanes(
+            payloads["predecessor_manifest"],
+            payloads["predecessor_curve"],
+            payloads["candidate_manifest"],
+            payloads["candidate_curve"],
+            candidate_lane=candidate_lane,
+            epochs=epochs,
+            trusted_source_identity=trusted_source_identity,
+            control_manifest=payloads.get("control_manifest"),
+            control_curve=payloads.get("control_curve"),
+            _decision_stack=active_stack,
+        )
+    recorded_core = dict(decision)
+    recorded_core.pop("created_at", None)
+    recorded_core.pop("inputs", None)
+    if recorded_core != recomputed:
+        raise ValueError("Stage C decision does not match recomputed inputs")
+    return path, recomputed
+
+
+def verify_five_epoch_prerequisite(
+    decision_path: str | Path,
+    *,
+    candidate_lane: str,
+    trusted_source_identity: Mapping[str, Any],
+    _decision_stack: frozenset[str] | None = None,
+) -> dict[str, Any]:
+    """Recompute and bind the matched 5-epoch decision required before a candidate 20-epoch run."""
+    if candidate_lane not in STAGE_C_PREDECESSOR:
+        raise ValueError(f"Stage C 20-epoch prerequisite is unsupported for lane {candidate_lane}")
+    path, recomputed = _recompute_decision_file(
+        decision_path,
+        trusted_source_identity=trusted_source_identity,
+        _decision_stack=_decision_stack,
+    )
+    if (
+        recomputed.get("epochs") != 5
+        or recomputed.get("passed") is not True
+        or recomputed.get("advance_to_20_epochs") is not True
+        or recomputed.get("candidate_lane") != candidate_lane
+        or recomputed.get("next_lane") != candidate_lane
+        or recomputed.get("selected_candidate") is not None
+    ):
+        raise ValueError(f"Stage C {candidate_lane} did not earn a matched 5-to-20-epoch promotion")
+    source_commit = trusted_source_identity.get("commit")
+    if recomputed.get("matched_fingerprint", {}).get("source_code", {}).get("commit") != source_commit:
+        raise ValueError("Stage C 5-epoch prerequisite source commit drift")
+    return {
+        "path": str(path),
+        "sha256": sha256_file(path),
+        "candidate_lane": candidate_lane,
+        "predecessor_lane": STAGE_C_PREDECESSOR[candidate_lane],
+        "source_commit": source_commit,
+        "passed": True,
+        "advance_to_20_epochs": True,
+    }
+
+
+def verify_predecessor_decision(
+    decision_path: str | Path,
+    *,
+    current_lane: str,
+    current_epochs: int,
+    trusted_source_identity: Mapping[str, Any],
+    _decision_stack: frozenset[str] | None = None,
+) -> dict[str, Any]:
+    """Require the direct predecessor to have completed and failed before a later cumulative lane."""
+    if current_lane not in {"metric-loss", "range-penalty"}:
+        raise ValueError(f"Stage C predecessor decision is unsupported for lane {current_lane}")
+    path, recomputed = _recompute_decision_file(
+        decision_path,
+        trusted_source_identity=trusted_source_identity,
+        _decision_stack=_decision_stack,
+    )
+    predecessor_lane = STAGE_C_PREDECESSOR[current_lane]
+    decision_epochs = int(recomputed.get("epochs", 20 if predecessor_lane == "clamp-ste" else -1))
+    allowed_epochs = {20}
+    if current_lane == "range-penalty" and current_epochs == 5:
+        allowed_epochs.add(5)
+    if (
+        recomputed.get("candidate_lane") != predecessor_lane
+        or decision_epochs not in allowed_epochs
+        or recomputed.get("passed") is not False
+        or recomputed.get("selected_candidate") is not None
+        or recomputed.get("next_lane") != current_lane
+    ):
+        raise ValueError(
+            f"Stage C {current_lane} requires a failed direct-predecessor decision; "
+            f"got lane={recomputed.get('candidate_lane')} epochs={decision_epochs} "
+            f"passed={recomputed.get('passed')} selected={recomputed.get('selected_candidate')} "
+            f"next={recomputed.get('next_lane')}"
+        )
+    source_commit = trusted_source_identity.get("commit")
+    if recomputed.get("matched_fingerprint", {}).get("source_code", {}).get("commit") != source_commit:
+        raise ValueError("Stage C predecessor decision source commit drift")
+    return {
+        "path": str(path),
+        "sha256": sha256_file(path),
+        "predecessor_lane": predecessor_lane,
+        "decision_epochs": decision_epochs,
+        "next_lane": current_lane,
+        "source_commit": source_commit,
+        "passed": False,
+        "selected_candidate": None,
+        "diagnostic_only": current_lane == "range-penalty" and decision_epochs == 5,
+    }
+
+
+def _load_verified_official_depth_model(
+    model_path: Path,
+    yolo_factory: Callable[[str], Any] | None = None,
+) -> tuple[Any, dict[str, Any], dict[str, Any]]:
+    """Load the frozen official checkpoint and verify the exact head used by Stage C."""
+    resolved = model_path.resolve(strict=True)
+    if sha256_file(resolved) != OFFICIAL_PT_SHA256:
+        raise ValueError("Stage C official checkpoint SHA drift")
+    if yolo_factory is None:
+        from ultralytics import YOLO
+
+        yolo_factory = YOLO
+    model = yolo_factory(str(resolved))
+    if getattr(model, "task", None) != "depth":
+        raise ValueError(f"Stage C checkpoint task must be depth, got {getattr(model, 'task', None)!r}")
+    calibration_reset = _reset_depth_calibration_for_training(model)
+    from ultralytics.nn.modules.head import Depth
+
+    heads = [module for module in model.model.modules() if isinstance(module, Depth)]
+    if len(heads) != 1:
+        raise RuntimeError(f"expected exactly one official Depth head, found {len(heads)}")
+    equivalence = verify_forward_and_gradient_contract(heads[0])
+    return model, calibration_reset, equivalence
 
 
 def run_stage_c(
@@ -1466,12 +2879,41 @@ def run_stage_c(
     if config.epochs not in STAGE_C_EPOCH_CHOICES:
         raise ValueError(f"Stage C epochs must be one of {STAGE_C_EPOCH_CHOICES}, got {config.epochs}")
     source_identity = source_code_identity(config.source_commit)
+    if config.epochs == 20 and config.lane != "control":
+        if config.five_epoch_decision is None:
+            raise ValueError(f"Stage C {config.lane} 20-epoch run requires --five-epoch-decision")
+        five_epoch_prerequisite = verify_five_epoch_prerequisite(
+            config.five_epoch_decision,
+            candidate_lane=config.lane,
+            trusted_source_identity=source_identity,
+        )
+    else:
+        if config.five_epoch_decision is not None:
+            raise ValueError("--five-epoch-decision is allowed only for non-control 20-epoch runs")
+        five_epoch_prerequisite = None
+    if config.lane in {"metric-loss", "range-penalty"}:
+        if config.predecessor_decision is None:
+            raise ValueError(f"Stage C {config.lane} requires --predecessor-decision")
+        predecessor_decision = verify_predecessor_decision(
+            config.predecessor_decision,
+            current_lane=config.lane,
+            current_epochs=config.epochs,
+            trusted_source_identity=source_identity,
+        )
+    else:
+        if config.predecessor_decision is not None:
+            raise ValueError("--predecessor-decision is allowed only for metric-loss and range-penalty lanes")
+        predecessor_decision = None
+    environment = environment_reader()
+    _validate_environment({"environment": environment}, config.lane)
     if not model_path.is_file() or model_path.suffix.lower() != ".pt":
         raise FileNotFoundError(f"missing official Stage C checkpoint: {model_path}")
     if sha256_file(model_path) != OFFICIAL_PT_SHA256:
         raise ValueError("Stage C official checkpoint SHA drift")
     if not data_path.is_file():
         raise FileNotFoundError(f"missing Stage C dataset YAML: {data_path}")
+    source_audit = audit_frozen_front_source(data_path)
+    overrides = training_overrides(config, source_audit)
     destination.parent.mkdir(parents=True, exist_ok=True)
     destination.mkdir(exist_ok=False)
     manifest_path = destination / "run_manifest.json"
@@ -1483,14 +2925,16 @@ def run_stage_c(
         "phase": "five-epoch-early-gate" if config.epochs == 5 else "twenty-epoch-extension",
         "source_code": source_identity,
         "source_checkpoint": {"path": str(model_path), "sha256": OFFICIAL_PT_SHA256},
-        "environment": environment_reader(),
+        "environment": environment,
+        "five_epoch_prerequisite": five_epoch_prerequisite,
+        "predecessor_decision": predecessor_decision,
+        "diagnostic_only": bool(predecessor_decision and predecessor_decision.get("diagnostic_only") is True),
+        "source_audit": source_audit,
+        "effective_overrides": overrides,
     }
     _write_json(manifest_path, manifest)
     try:
-        source_audit = audit_frozen_front_source(data_path)
-        overrides = training_overrides(config, source_audit)
-        manifest["source_audit"] = source_audit
-        manifest["effective_overrides"] = overrides
+        manifest["loss_contract"] = verify_loss_contract(config.lane)
         manifest["training_contract"] = {
             "lane": config.lane,
             "native_hw": list(NATIVE_HW),
@@ -1508,23 +2952,10 @@ def run_stage_c(
             "nan_recovery": False,
         }
         _write_json(manifest_path, manifest)
-        if yolo_factory is None:
-            from ultralytics import YOLO
-
-            yolo_factory = YOLO
-        model = yolo_factory(str(model_path))
-        if getattr(model, "task", None) != "depth":
-            raise ValueError(f"Stage C checkpoint task must be depth, got {getattr(model, 'task', None)!r}")
-        calibration_reset = _reset_depth_calibration_for_training(model)
+        model, calibration_reset, equivalence = _load_verified_official_depth_model(model_path, yolo_factory)
         snapshot_dir = destination / "snapshots"
         snapshot_dir.mkdir()
         step0 = _save_identity_step0(model, snapshot_dir / "step0000.pt")
-        from ultralytics.nn.modules.head import Depth
-
-        heads = [module for module in model.model.modules() if isinstance(module, Depth)]
-        if len(heads) != 1:
-            raise RuntimeError(f"expected exactly one official Depth head, found {len(heads)}")
-        equivalence = verify_forward_and_gradient_contract(heads[0])
         manifest.update(
             {
                 "calibration_reset": calibration_reset,
@@ -1550,6 +2981,10 @@ def run_stage_c(
             _verify_epoch_checkpoint(train_dir / "weights" / f"epoch{epoch}.pt", epoch, updates_per_epoch)
             for epoch in range(config.epochs)
         ]
+        loss_history = _audit_results_csv(train_dir / "results.csv", config.lane, config.epochs)
+        checkpoint_portability = _verify_clean_checkpoint_load(
+            train_dir / "weights" / f"epoch{config.epochs - 1}.pt"
+        )
         manifest["training_completed_at"] = _utc_now()
         manifest["trainer"] = {
             "epoch_zero_based": trainer.epoch,
@@ -1558,8 +2993,11 @@ def run_stage_c(
             "ema_updates": int(trainer.ema.updates),
             "epoch_records": trainer.epoch_records,
             "loader_audit": trainer.loader_audit,
+            "criterion_audit": trainer.criterion_audit,
         }
         manifest["checkpoints"] = checkpoints
+        manifest["loss_history"] = loss_history
+        manifest["checkpoint_portability"] = checkpoint_portability
         _write_json(manifest_path, manifest)
 
         diagnostics_root = destination / "diagnostics"
@@ -1616,6 +3054,8 @@ def run_stage_c(
                     "raw_metric_curve_json_sha256": sha256_file(curve_json),
                     "raw_metric_curve_csv": str(curve_csv),
                     "raw_metric_curve_csv_sha256": sha256_file(curve_csv),
+                    "results_csv": loss_history["path"],
+                    "results_csv_sha256": loss_history["sha256"],
                     f"{gate_key}_json": str(gate_path),
                     f"{gate_key}_json_sha256": sha256_file(gate_path),
                 },
@@ -1637,7 +3077,7 @@ def run_stage_c(
 
 def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
-        description="Run one frozen native YOLO26-Depth Stage-C control or clamp-gradient lane."
+        description="Run one frozen native YOLO26-Depth Stage-C control, clamp-STE, metric-loss, or range lane."
     )
     parser.add_argument("--model", type=Path, required=True, help="Official yolo26n-depth.pt.")
     parser.add_argument("--data", type=Path, required=True, help="Frozen front-only DiscoverMonoDepth YAML.")
@@ -1651,7 +3091,17 @@ def build_parser() -> argparse.ArgumentParser:
         default=STAGE_C_EPOCHS,
         help="Run the frozen 5-epoch early gate or the matched 20-epoch extension.",
     )
+    parser.add_argument(
+        "--predecessor-decision",
+        type=Path,
+        help="Required recomputable failed predecessor decision for metric-loss and range-penalty lanes.",
+    )
     parser.add_argument("--source-commit", required=True, help="Full immutable local Git commit for this source copy.")
+    parser.add_argument(
+        "--five-epoch-decision",
+        type=Path,
+        help="Required recomputable matched 5-epoch decision for a non-control 20-epoch lane.",
+    )
     return parser
 
 
@@ -1666,6 +3116,8 @@ def main(argv: list[str] | None = None) -> None:
             lane=args.lane,
             source_commit=args.source_commit,
             epochs=args.epochs,
+            five_epoch_decision=args.five_epoch_decision,
+            predecessor_decision=args.predecessor_decision,
         )
     )
     print(json.dumps(_jsonable(result), indent=2, sort_keys=True))

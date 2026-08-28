@@ -2,12 +2,18 @@ from __future__ import annotations
 
 import hashlib
 import json
+import os
+import subprocess
+from copy import deepcopy
 from pathlib import Path
+from types import SimpleNamespace
 
 import pytest
 import torch
+import torch.nn.functional as F
 
 from ultralytics.nn.modules.head import Depth
+from ultralytics.utils.loss import DepthLoss26
 
 from tinymonodepth.stage_c import (
     BASELINE,
@@ -26,19 +32,37 @@ from tinymonodepth.stage_c import (
     STAGE_C_BATCH,
     STAGE_C_EPOCH_CHOICES,
     STAGE_C_EPOCHS,
+    STAGE_C_HEAD_HW,
+    STAGE_C_METRIC_LANES,
+    STAGE_C_STE_LANES,
     TWENTY_EPOCH_EPE_MAX_M,
     TWENTY_EPOCH_RMSE_MAX_M,
     UPSTREAM_DEPTH_FORWARD_SHA256,
+    UPSTREAM_DEPTH_LOSS_SHA256,
     RunConfig,
+    StageCCumulativeDepthLoss,
+    StageCTrainer,
+    _assert_finite_gradients,
+    _assert_finite_training_state,
+    _audit_checkpoint_serialization_state,
+    _audit_results_csv,
+    _load_verified_official_depth_model,
+    _verify_clean_checkpoint_load,
     build_parser,
+    compare_cumulative_candidate_lanes as _compare_cumulative_candidate_lanes,
     compare_twenty_epoch_lanes as _compare_twenty_epoch_lanes,
     depth_forward_lane,
     evaluate_five_epoch_gate,
     evaluate_twenty_epoch_gate,
+    run_stage_c,
     straight_through_clamp,
     source_code_identity,
     training_overrides,
     verify_forward_and_gradient_contract,
+    verify_five_epoch_prerequisite,
+    verify_loss_contract,
+    verify_predecessor_decision,
+    write_cumulative_candidate_comparison,
     write_twenty_epoch_comparison,
 )
 
@@ -68,13 +92,21 @@ def _rows(epe: float, rmse: float, *, epochs: int = STAGE_C_EPOCHS) -> list[dict
                 "invalid_nonfinite_count": 0,
                 "invalid_nonpositive_count": 0,
                 "true_head_ge_5_count": 100,
+                "true_head_finite_count": SOURCE_TRUE_HEAD_TOTAL_COUNT,
                 "true_head_total_count": SOURCE_TRUE_HEAD_TOTAL_COUNT,
+                "true_head_ge_5_fraction": 100 / SOURCE_TRUE_HEAD_TOTAL_COUNT,
                 "per_scene": {
                     scene: {
                         "image_count": count,
                         "epe_m": epe,
                         "rmse_m": rmse,
                         "scale_ratio": 1.0,
+                        "true_head_ge_5_count": (
+                            100
+                            if scene == next(iter(SOURCE_SCENE_COUNTS["val"]))
+                            else 0
+                        ),
+                        "true_head_finite_count": count * 88 * 160,
                         "true_head_total_count": count * 88 * 160,
                     }
                     for scene, count in SOURCE_SCENE_COUNTS["val"].items()
@@ -94,7 +126,25 @@ def _trusted_source_identity() -> dict:
     }
 
 
-def _manifest(lane: str, curve: dict) -> dict:
+def _manifest(lane: str, curve: dict, *, epochs: int | None = None) -> dict:
+    epochs = int(curve["epochs"] if epochs is None else epochs)
+    gate = evaluate_five_epoch_gate(curve["rows"]) if epochs == 5 else evaluate_twenty_epoch_gate(curve["rows"])
+    gate_key = "gate5" if epochs == 5 else "gate20_eligibility"
+    prerequisite = (
+        {
+            "path": f"/{lane}/matched5.json",
+            "sha256": hashlib.sha256(f"{lane}-matched5".encode()).hexdigest(),
+            "candidate_lane": lane,
+            "predecessor_lane": {"clamp-ste": "control", "metric-loss": "clamp-ste", "range-penalty": "metric-loss"}[
+                lane
+            ],
+            "source_commit": "a" * 40,
+            "passed": True,
+            "advance_to_20_epochs": True,
+        }
+        if epochs == 20 and lane != "control"
+        else None
+    )
     source_audit = {
         "schema_version": 1,
         "data_yaml": "/data/dataset-front.yaml",
@@ -127,14 +177,14 @@ def _manifest(lane: str, curve: dict) -> dict:
             device="0",
             lane=lane,
             source_commit="a" * 40,
-            epochs=20,
+            epochs=epochs,
         ),
         source_audit,
     )
     checkpoint_args = {key: value for key, value in overrides.items() if not key.startswith("_")}
     epoch_records = []
     checkpoints = []
-    for epoch in range(20):
+    for epoch in range(epochs):
         updates = (epoch + 1) * 363
         checkpoint_path = f"/{lane}/train/weights/epoch{epoch}.pt"
         checkpoint_sha = _checkpoint_sha(lane, epoch)
@@ -143,6 +193,32 @@ def _manifest(lane: str, curve: dict) -> dict:
                 "epoch_zero_based": epoch,
                 "optimizer_updates": updates,
                 "ema_updates": updates,
+                "serialization_audit": {
+                    "fp16_max": 65504.0,
+                    "model": {
+                        "floating_tensor_count": 1,
+                        "element_count": 1,
+                        "max_abs": 1.0,
+                        "finite": True,
+                        "fp16_representable": True,
+                    },
+                    "ema": {
+                        "floating_tensor_count": 1,
+                        "element_count": 1,
+                        "max_abs": 1.0,
+                        "finite": True,
+                        "fp16_representable": True,
+                    },
+                    "optimizer": {
+                        "floating_tensor_count": 1,
+                        "fp16_converted_tensor_count": 1,
+                        "element_count": 1,
+                        "max_abs": 1.0,
+                        "finite": True,
+                        "fp16_representable": True,
+                    },
+                    "upstream_repair_required": False,
+                },
                 "path": checkpoint_path,
                 "sha256": checkpoint_sha,
             }
@@ -158,6 +234,8 @@ def _manifest(lane: str, curve: dict) -> dict:
                 "task": "depth",
                 "cal_a": 1.0,
                 "cal_b": 0.0,
+                "criterion_none": True,
+                "dynamic_forward_none": True,
                 "ultralytics_version": "8.4.130",
                 "train_args": checkpoint_args,
             }
@@ -165,7 +243,10 @@ def _manifest(lane: str, curve: dict) -> dict:
     return {
         "status": "completed",
         "lane": lane,
-        "phase": "twenty-epoch-extension",
+        "phase": "five-epoch-early-gate" if epochs == 5 else "twenty-epoch-extension",
+        "diagnostic_only": False,
+        "five_epoch_prerequisite": prerequisite,
+        gate_key: gate,
         "source_code": _trusted_source_identity(),
         "source_checkpoint": {
             "path": "/models/yolo26n-depth.pt",
@@ -182,18 +263,19 @@ def _manifest(lane: str, curve: dict) -> dict:
             "cuda_devices": ["NVIDIA GeForce RTX 5090 D v2"],
         },
         "source_audit": source_audit,
+        "loss_contract": verify_loss_contract(lane),
         "training_contract": {
             "lane": lane,
             "native_hw": [352, 640],
             "train_rows": SOURCE_COUNTS["train"],
             "val_rows": SOURCE_COUNTS["val"],
             "test_split_opened": False,
-            "epochs": 20,
+            "epochs": epochs,
             "batch": 8,
             "nbs": 8,
             "accumulate": 1,
             "updates_per_epoch": 363,
-            "optimizer_updates": 7260,
+            "optimizer_updates": 363 * epochs,
             "automatic_calibration": False,
             "oom_auto_batch": False,
             "nan_recovery": False,
@@ -226,12 +308,13 @@ def _manifest(lane: str, curve: dict) -> dict:
         },
         "lane_contract": {
             "lane": lane,
-            "patched": lane == "clamp-ste",
+            "patched": lane in STAGE_C_STE_LANES,
             "upstream_forward_sha256": UPSTREAM_DEPTH_FORWARD_SHA256,
             "forward_semantics": "hard clamp [-4,5] then exp",
             "backward_semantics": (
-                "identity through clamp" if lane == "clamp-ste" else "official hard-clamp gradient"
+                "identity through clamp" if lane in STAGE_C_STE_LANES else "official hard-clamp gradient"
             ),
+            "training_outputs": ["depth", "raw_log_depth"] if lane in STAGE_C_STE_LANES else ["depth"],
         },
         "forward_gradient_contract": {
             "upstream_forward_sha256": UPSTREAM_DEPTH_FORWARD_SHA256,
@@ -242,13 +325,21 @@ def _manifest(lane: str, curve: dict) -> dict:
             "gradient_probe_inputs": [-5.0, 0.0, 6.0],
             "official_gradient": [0.0, 1.0, 0.0],
             "straight_through_gradient": [1.0, 1.0, 1.0],
+            "ste_training_outputs": ["depth", "raw_log_depth"],
+            "ste_raw_redecode_equal": True,
         },
         "trainer": {
-            "epoch_zero_based": 19,
+            "epoch_zero_based": epochs - 1,
             "pipeline_build_count": 1,
-            "optimizer_updates": 7260,
-            "ema_updates": 7260,
+            "optimizer_updates": 363 * epochs,
+            "ema_updates": 363 * epochs,
             "epoch_records": epoch_records,
+            "criterion_audit": {
+                "class": "StageCCumulativeDepthLoss" if lane in STAGE_C_METRIC_LANES else "DepthLoss26",
+                "loss_names": verify_loss_contract(lane)["definition"]["loss_names"],
+                "stage_c_lane": lane if lane in STAGE_C_METRIC_LANES else None,
+                "verified": True,
+            },
             "loader_audit": {
                 split: {
                     "count": SOURCE_COUNTS[split],
@@ -269,20 +360,53 @@ def _manifest(lane: str, curve: dict) -> dict:
             },
         },
         "checkpoints": checkpoints,
+        "loss_history": {
+            "path": f"/{lane}/train/results.csv",
+            "sha256": hashlib.sha256(f"{lane}-{epochs}-results".encode()).hexdigest(),
+            "row_count": epochs,
+            "columns": [
+                "epoch",
+                "time",
+                *[f"train/{name}" for name in verify_loss_contract(lane)["definition"]["loss_names"]],
+                "lr/pg0",
+            ],
+            "required_loss_columns": [
+                f"train/{name}" for name in verify_loss_contract(lane)["definition"]["loss_names"]
+            ],
+            "loss_summaries": {
+                f"train/{name}": {"first": 1.0, "last": 0.5, "min": 0.5, "max": 1.0}
+                for name in verify_loss_contract(lane)["definition"]["loss_names"]
+            },
+        },
+        "checkpoint_portability": {
+            "loaded": True,
+            "criterion_none": True,
+            "dynamic_forward_none": True,
+            "head_count": 1,
+            "repository_importable": False,
+            "site_pth_processed": False,
+            "path": f"/{lane}/train/weights/epoch{epochs - 1}.pt",
+            "sha256": _checkpoint_sha(lane, epochs - 1),
+        },
         "artifacts": {
             "raw_metric_curve_json_sha256": hashlib.sha256(
                 (json.dumps(curve, indent=2, sort_keys=True) + "\n").encode()
-            ).hexdigest()
+            ).hexdigest(),
+            "results_csv_sha256": hashlib.sha256(f"{lane}-{epochs}-results".encode()).hexdigest(),
+            f"{gate_key}_json_sha256": hashlib.sha256(
+                (json.dumps(gate, indent=2, sort_keys=True) + "\n").encode()
+            ).hexdigest(),
         },
     }
 
 
 def _curve(lane: str, rows: list[dict]) -> dict:
+    epochs = len(rows)
     return {
         "schema_version": 1,
         "protocol": "Stage A raw/native/identity",
         "lane": lane,
-        "epochs": 20,
+        "epochs": epochs,
         "rows": [
             {
                 **row,
@@ -297,6 +421,184 @@ def _curve(lane: str, rows: list[dict]) -> dict:
 
 def _checkpoint_sha(lane: str, epoch: int) -> str:
     return hashlib.sha256(f"{lane}-epoch-{epoch}".encode()).hexdigest()
+
+
+def _write_fixture_json(path: Path, payload: dict) -> Path:
+    """Persist one fixture payload with the same canonical bytes used by writers."""
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text(json.dumps(payload, indent=2, sort_keys=True) + "\n", encoding="utf-8")
+    return path
+
+
+def _lineage_curve(
+    lane: str,
+    *,
+    epochs: int,
+    epe: float,
+    rmse: float,
+    saturation_count: int,
+) -> dict:
+    """Build a validator-consistent curve with an explicit final saturation count."""
+    curve = _curve(lane, _rows(epe, rmse, epochs=epochs))
+    final = curve["rows"][-1]
+    final["true_head_ge_5_count"] = saturation_count
+    final["true_head_ge_5_fraction"] = saturation_count / SOURCE_TRUE_HEAD_TOTAL_COUNT
+    first_scene = next(iter(SOURCE_SCENE_COUNTS["val"]))
+    final["per_scene"][first_scene]["true_head_ge_5_count"] = saturation_count
+    return curve
+
+
+def _materialize_lineage_run(
+    root: Path,
+    lane: str,
+    *,
+    epochs: int,
+    epe: float,
+    rmse: float,
+    saturation_count: int,
+    predecessor_decision: dict | None = None,
+    five_epoch_prerequisite: dict | None = None,
+) -> tuple[Path, Path, dict, dict]:
+    """Materialize a manifest/curve pair after all lineage fields are known."""
+    curve = _lineage_curve(
+        lane,
+        epochs=epochs,
+        epe=epe,
+        rmse=rmse,
+        saturation_count=saturation_count,
+    )
+    manifest = _manifest(lane, curve, epochs=epochs)
+    if predecessor_decision is not None:
+        manifest["predecessor_decision"] = deepcopy(predecessor_decision)
+        manifest["diagnostic_only"] = bool(predecessor_decision.get("diagnostic_only", False))
+    if five_epoch_prerequisite is not None:
+        manifest["five_epoch_prerequisite"] = deepcopy(five_epoch_prerequisite)
+    manifest_path = _write_fixture_json(root / f"{lane}-{epochs}-manifest.json", manifest)
+    curve_path = _write_fixture_json(root / f"{lane}-{epochs}-curve.json", curve)
+    return manifest_path, curve_path, manifest, curve
+
+
+def _build_c1_20_failed_lineage(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> dict:
+    """Create writer-produced C1-20 failure and its real C1-5 promotion proof."""
+    monkeypatch.setattr(
+        "tinymonodepth.stage_c.source_code_identity", lambda _commit: _trusted_source_identity()
+    )
+    root = tmp_path / "c1"
+    control5 = _materialize_lineage_run(
+        root, "control", epochs=5, epe=1.2, rmse=1.5, saturation_count=100
+    )
+    clamp5 = _materialize_lineage_run(
+        root, "clamp-ste", epochs=5, epe=1.0, rmse=1.0, saturation_count=50
+    )
+    c1_5_path = root / "c1-5-decision.json"
+    c1_5_report = write_cumulative_candidate_comparison(
+        control5[0],
+        control5[1],
+        clamp5[0],
+        clamp5[1],
+        c1_5_path,
+        candidate_lane="clamp-ste",
+        epochs=5,
+    )
+    assert c1_5_report["passed"] is True
+    c1_5_summary = verify_five_epoch_prerequisite(
+        c1_5_path,
+        candidate_lane="clamp-ste",
+        trusted_source_identity=_trusted_source_identity(),
+    )
+
+    control20 = _materialize_lineage_run(
+        root, "control", epochs=20, epe=1.2, rmse=2.0, saturation_count=100
+    )
+    clamp20 = _materialize_lineage_run(
+        root,
+        "clamp-ste",
+        epochs=20,
+        epe=1.1,
+        rmse=2.0,
+        saturation_count=100,
+        five_epoch_prerequisite=c1_5_summary,
+    )
+    c1_20_path = root / "c1-20-decision.json"
+    c1_20_report = write_twenty_epoch_comparison(
+        control20[0],
+        control20[1],
+        clamp20[0],
+        clamp20[1],
+        c1_20_path,
+        five_epoch_decision_path=c1_5_path,
+    )
+    assert c1_20_report["passed"] is False
+    assert c1_20_report["candidate_lane"] == "clamp-ste"
+    assert c1_20_report["next_lane"] == "metric-loss"
+    return {
+        "root": root,
+        "control5": control5,
+        "clamp5": clamp5,
+        "c1_5": c1_5_path,
+        "c1_5_summary": c1_5_summary,
+        "control20": control20,
+        "clamp20": clamp20,
+        "c1_20": c1_20_path,
+        "c1_20_report": c1_20_report,
+    }
+
+
+def _build_c2_5_decision(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    c1: dict,
+    *,
+    passing: bool,
+) -> tuple[Path, dict, tuple[Path, Path, dict, dict]]:
+    """Build a C2-5 decision, binding the C1-20 authorization decision."""
+    root = tmp_path / ("c2-5-pass" if passing else "c2-5-fail")
+    c1_summary = verify_predecessor_decision(
+        c1["c1_20"],
+        current_lane="metric-loss",
+        current_epochs=5,
+        trusted_source_identity=_trusted_source_identity(),
+    )
+    metric5 = _materialize_lineage_run(
+        root,
+        "metric-loss",
+        epochs=5,
+        epe=0.9 if passing else 1.1,
+        rmse=0.9 if passing else 1.0,
+        saturation_count=10 if passing else 50,
+        predecessor_decision=c1_summary,
+    )
+    decision = root / "c2-5-decision.json"
+    report = write_cumulative_candidate_comparison(
+        c1["clamp5"][0],
+        c1["clamp5"][1],
+        metric5[0],
+        metric5[1],
+        decision,
+        candidate_lane="metric-loss",
+        epochs=5,
+        predecessor_decision_path=c1["c1_20"],
+    )
+    assert report["passed"] is passing
+    if passing:
+        assert report["advance_to_20_epochs"] is True
+    else:
+        assert report["next_lane"] == "range-penalty"
+    return decision, report, metric5
+
+
+def _valid_clamp20_manifest(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    curve: dict,
+    *,
+    c1: dict | None = None,
+) -> dict:
+    """Attach a real passed C1-5 promotion proof to an in-memory C1-20 manifest."""
+    c1 = c1 or _build_c1_20_failed_lineage(tmp_path / "auth-seed", monkeypatch)
+    manifest = _manifest("clamp-ste", curve, epochs=20)
+    manifest["five_epoch_prerequisite"] = deepcopy(c1["c1_5_summary"])
+    return manifest
 
 
 def compare_twenty_epoch_lanes(
@@ -314,6 +616,37 @@ def compare_twenty_epoch_lanes(
     )
 
 
+def compare_cumulative_candidate_lanes(
+    predecessor_manifest: dict,
+    predecessor_curve: dict,
+    candidate_manifest: dict,
+    candidate_curve: dict,
+    *,
+    candidate_lane: str,
+    epochs: int,
+    control_manifest: dict | None = None,
+    control_curve: dict | None = None,
+) -> dict:
+    return _compare_cumulative_candidate_lanes(
+        predecessor_manifest,
+        predecessor_curve,
+        candidate_manifest,
+        candidate_curve,
+        candidate_lane=candidate_lane,
+        epochs=epochs,
+        trusted_source_identity=_trusted_source_identity(),
+        control_manifest=control_manifest,
+        control_curve=control_curve,
+    )
+
+
+class _LossModel(torch.nn.Module):
+    def __init__(self) -> None:
+        super().__init__()
+        self.anchor = torch.nn.Parameter(torch.zeros(()))
+        self.args = SimpleNamespace(dlog=1.0, dgrad=0.5, dlam=0.0)
+
+
 def test_straight_through_clamp_preserves_values_and_replaces_gradient():
     official = torch.tensor([-5.0, 0.0, 6.0], requires_grad=True)
     official_output = official.clamp(-4.0, 5.0)
@@ -324,6 +657,554 @@ def test_straight_through_clamp_preserves_values_and_replaces_gradient():
     assert torch.equal(candidate_output, official_output)
     assert official.grad.tolist() == [0.0, 1.0, 0.0]
     assert candidate.grad.tolist() == [1.0, 1.0, 1.0]
+
+
+def test_clamp_lane_keeps_forward_and_loss_exact_but_changes_saturated_head_gradient():
+    torch.manual_seed(17)
+    official_head = Depth(c_mid=16, ch=(4, 8, 16)).train()
+    with torch.no_grad():
+        official_head.head[-1].weight.zero_()
+        official_head.head[-1].bias.fill_(6.0)
+    candidate_head = deepcopy(official_head)
+    features = [
+        torch.randn(1, 4, 8, 16),
+        torch.randn(1, 8, 4, 8),
+        torch.randn(1, 16, 2, 4),
+    ]
+    official_output = official_head([value.clone() for value in features])
+    with depth_forward_lane("clamp-ste"):
+        candidate_output = candidate_head([value.clone() for value in features])
+    target = {"depth": torch.ones((1, 8, 16))}
+    official_loss, _ = DepthLoss26(_LossModel())(official_output, target)
+    candidate_loss, _ = DepthLoss26(_LossModel())(candidate_output, target)
+    assert torch.equal(official_output["depth"], candidate_output["depth"])
+    assert torch.equal(official_loss, candidate_loss)
+    official_loss.sum().backward()
+    candidate_loss.sum().backward()
+    assert torch.equal(
+        official_head.head[-1].bias.grad,
+        torch.zeros_like(official_head.head[-1].bias.grad),
+    )
+    assert torch.count_nonzero(candidate_head.head[-1].bias.grad).item() == 1
+
+
+def test_loss_definition_and_vendor_hash_are_frozen():
+    contract = verify_loss_contract("metric-loss")
+    assert contract["definition"]["metric_smooth_l1"]["beta_m"] == 1.0
+    assert contract["definition"]["metric_smooth_l1"]["weight"] == 1.0
+    assert contract["definition"]["range_penalty"]["enabled"] is False
+    assert contract["probes"]["valid_mask"] == [False, False, True, True]
+    assert contract["probes"]["saturated_metric_gradient_nonzero"] is True
+
+
+def test_stage_c_metric_criterion_matches_resize_mask_and_exact_batch_scaling():
+    batch_size = 2
+    model = _LossModel()
+    criterion = StageCCumulativeDepthLoss(model, "metric-loss")
+    pred = torch.linspace(0.5, 12.0, batch_size * STAGE_C_HEAD_HW[0] * STAGE_C_HEAD_HW[1]).reshape(
+        batch_size, 1, *STAGE_C_HEAD_HW
+    )
+    pred.requires_grad_()
+    gt = torch.linspace(0.4, 7.5, batch_size * 352 * 640).reshape(batch_size, 352, 640)
+    gt[0, 0, 0] = 0.0
+    gt[0, 0, 1] = 0.001
+    gt[0, 0, 2] = 0.0011
+    gt[0, 0, 3] = 9.0  # The frozen metric-loss mask has no extra GT <= 8 m condition.
+    batch = {"depth": gt}
+
+    upstream_loss, _ = DepthLoss26(model)({"depth": pred}, batch)
+    loss, items = criterion({"depth": pred}, batch)
+    resized_true = F.interpolate(pred, size=(352, 640), mode="bilinear", align_corners=True)
+    resized_false = F.interpolate(pred, size=(352, 640), mode="bilinear", align_corners=False)
+    valid = gt.unsqueeze(1) > 0.001
+    expected_metric = F.smooth_l1_loss(
+        resized_true[valid], gt.unsqueeze(1)[valid], beta=1.0, reduction="mean"
+    )
+    wrong_resize_metric = F.smooth_l1_loss(
+        resized_false[valid], gt.unsqueeze(1)[valid], beta=1.0, reduction="mean"
+    )
+
+    assert loss.shape == (3,)
+    assert set(items) == {"dlog_loss", "dgrad_loss", "dmetric_loss"}
+    assert torch.equal(loss[:2], upstream_loss)
+    assert items["dmetric_loss"].item() == pytest.approx(expected_metric.item())
+    assert loss[2].item() == pytest.approx(expected_metric.item() * batch_size)
+    assert expected_metric.item() != pytest.approx(wrong_resize_metric.item())
+    loss.sum().backward()
+    assert pred.grad is not None and torch.isfinite(pred.grad).all()
+
+
+def test_stage_c_metric_criterion_uses_every_nonempty_valid_set_even_below_ten_pixels():
+    criterion = StageCCumulativeDepthLoss(_LossModel(), "metric-loss")
+    pred = torch.ones((2, 1, *STAGE_C_HEAD_HW), requires_grad=True)
+    gt = torch.zeros((2, 352, 640))
+    gt.reshape(-1)[:9] = 1.5
+    loss, items = criterion({"depth": pred}, {"depth": gt})
+    expected_metric = F.smooth_l1_loss(
+        torch.ones(9), torch.full((9,), 1.5), beta=1.0, reduction="mean"
+    )
+    assert loss.shape == (3,)
+    assert torch.equal(loss[:2], torch.zeros_like(loss[:2]))
+    assert items["dmetric_loss"].item() == pytest.approx(expected_metric.item())
+    assert loss[2].item() == pytest.approx(expected_metric.item() * 2)
+    loss.sum().backward()
+    assert pred.grad is not None and torch.count_nonzero(pred.grad).item() > 0
+
+
+def test_stage_c_metric_criterion_keeps_attached_zero_only_for_empty_valid_set():
+    criterion = StageCCumulativeDepthLoss(_LossModel(), "metric-loss")
+    pred = torch.ones((2, 1, *STAGE_C_HEAD_HW), requires_grad=True)
+    loss, items = criterion({"depth": pred}, {"depth": torch.zeros((2, 352, 640))})
+    assert torch.equal(loss, torch.zeros_like(loss))
+    assert items["dmetric_loss"].item() == 0.0
+    loss.sum().backward()
+    assert pred.grad is not None and torch.equal(pred.grad, torch.zeros_like(pred.grad))
+
+
+def test_metric_lane_does_not_consume_auxiliary_raw_logits():
+    criterion = StageCCumulativeDepthLoss(_LossModel(), "metric-loss")
+    pred = torch.ones((1, 1, *STAGE_C_HEAD_HW), requires_grad=True)
+    gt = torch.full((1, 352, 640), 2.0)
+    without_raw = criterion({"depth": pred}, {"depth": gt})
+    with_raw = criterion(
+        {"depth": pred, "raw_log_depth": torch.full_like(pred, 1_000.0)},
+        {"depth": gt},
+    )
+    assert torch.equal(without_raw[0], with_raw[0])
+    assert all(torch.equal(without_raw[1][key], with_raw[1][key]) for key in without_raw[1])
+
+
+def test_stage_c_range_criterion_uses_full_native_head_and_exact_batch_scaling():
+    batch_size = 2
+    criterion = StageCCumulativeDepthLoss(_LossModel(), "range-penalty")
+    pred = torch.ones((batch_size, 1, *STAGE_C_HEAD_HW), requires_grad=True)
+    gt = torch.ones((batch_size, 352, 640))
+    with pytest.raises(ValueError, match="raw_log_depth"):
+        criterion({"depth": pred}, {"depth": gt})
+
+    raw = torch.full((batch_size, 1, *STAGE_C_HEAD_HW), 1.0)
+    raw[0, 0, 0, 0] = 3.0
+    raw[1, 0, 0, 1] = -100.0  # No lower-range penalty.
+    raw.requires_grad_()
+    loss, items = criterion({"depth": pred, "raw_log_depth": raw}, {"depth": gt})
+    expected_range = torch.relu(raw.detach() - 2.0794415416798357).mean()
+    assert loss.shape == (4,)
+    assert "dmetric_loss" in items and "drange_loss" in items
+    assert items["drange_loss"].item() == pytest.approx(expected_range.item())
+    assert loss[3].item() == pytest.approx(expected_range.item() * batch_size)
+    loss.sum().backward()
+    assert raw.grad[0, 0, 0, 0].item() > 0
+    assert raw.grad[1, 0, 0, 1].item() == 0.0
+
+
+@pytest.mark.parametrize(
+    "bad_shape",
+    [(2, 1, 87, 160), (2, 1, 88, 159), (2, 2, 88, 160), (1, 1, 88, 160)],
+)
+def test_stage_c_range_criterion_rejects_raw_head_shape_drift(bad_shape: tuple[int, ...]):
+    criterion = StageCCumulativeDepthLoss(_LossModel(), "range-penalty")
+    pred = torch.ones((2, 1, *STAGE_C_HEAD_HW), requires_grad=True)
+    raw = torch.ones(bad_shape, requires_grad=True)
+    with pytest.raises(ValueError, match="raw head shape drift"):
+        criterion({"depth": pred, "raw_log_depth": raw}, {"depth": torch.ones((2, 352, 640))})
+
+
+def test_stage_c_range_validation_fallback_is_zero_only_without_gradients():
+    criterion = StageCCumulativeDepthLoss(_LossModel(), "range-penalty")
+    pred = torch.ones((2, 1, *STAGE_C_HEAD_HW))
+    with torch.inference_mode():
+        loss, items = criterion(pred, {"depth": torch.ones((2, 352, 640))})
+    assert loss[3].item() == 0.0
+    assert items["drange_loss"].item() == 0.0
+
+
+def test_metric_loss_training_outputs_are_explicit_and_eval_is_unchanged():
+    torch.manual_seed(3)
+    head = Depth(c_mid=16, ch=(4, 8, 16)).train()
+    inputs = [torch.randn(1, 4, 8, 16), torch.randn(1, 8, 4, 8), torch.randn(1, 16, 2, 4)]
+    with depth_forward_lane("metric-loss"):
+        train_output = head([value.clone() for value in inputs])
+    assert set(train_output) == {"depth", "raw_log_depth"}
+    head.eval()
+    with depth_forward_lane("metric-loss"):
+        eval_output = head([value.clone() for value in inputs])
+    assert isinstance(eval_output, torch.Tensor)
+
+
+@pytest.mark.parametrize("lane", ["metric-loss", "range-penalty"])
+def test_stage_c_trainer_installs_exact_cumulative_criterion(lane: str):
+    trainer = object.__new__(StageCTrainer)
+    trainer.model = _LossModel()
+    trainer.data = {"nc": 0, "names": {}}
+    trainer.args = trainer.model.args
+    trainer.stage_c_lane = lane
+    StageCTrainer.set_model_attributes(trainer)
+    assert isinstance(trainer.model.criterion, StageCCumulativeDepthLoss)
+    assert trainer.model.criterion.stage_c_lane == lane
+    assert tuple(trainer.model.criterion.loss_names) == tuple(
+        verify_loss_contract(lane)["definition"]["loss_names"]
+    )
+
+
+def _populated_optimizer_state() -> tuple[torch.nn.Module, torch.nn.Module, torch.optim.Optimizer]:
+    model = torch.nn.Linear(2, 1)
+    optimizer = torch.optim.AdamW(model.parameters(), lr=1e-4)
+    model(torch.ones((1, 2))).sum().backward()
+    optimizer.step()
+    optimizer.zero_grad()
+    return model, deepcopy(model), optimizer
+
+
+def test_checkpoint_serialization_audit_proves_upstream_repair_paths_are_noops():
+    model, ema, optimizer = _populated_optimizer_state()
+    report = _audit_checkpoint_serialization_state(model, ema, optimizer)
+    assert report["upstream_repair_required"] is False
+    assert report["model"]["finite"] is True
+    assert report["ema"]["fp16_representable"] is True
+    assert report["optimizer"]["fp16_converted_tensor_count"] > 0
+
+
+def test_checkpoint_serialization_audit_rejects_nonfinite_and_fp16_overflow_before_upstream_save():
+    model, ema, optimizer = _populated_optimizer_state()
+    with torch.no_grad():
+        next(ema.parameters()).fill_(float("inf"))
+    with pytest.raises(RuntimeError, match="EMA tensor is non-finite"):
+        _audit_checkpoint_serialization_state(model, ema, optimizer)
+
+    ema = deepcopy(model)
+    with torch.no_grad():
+        next(model.parameters()).fill_(65505.0)
+    with pytest.raises(RuntimeError, match="model tensor exceeds FP16 checkpoint range"):
+        _audit_checkpoint_serialization_state(model, ema, optimizer)
+
+
+def test_optimizer_step_guards_reject_nonfinite_gradients_and_state():
+    model, ema, optimizer = _populated_optimizer_state()
+    next(model.parameters()).grad = torch.full_like(next(model.parameters()), float("inf"))
+    with pytest.raises(RuntimeError, match="gradient is non-finite"):
+        _assert_finite_gradients(model)
+
+    next(model.parameters()).grad = torch.ones_like(next(model.parameters()))
+    _assert_finite_gradients(model)
+    with torch.no_grad():
+        next(ema.parameters()).fill_(float("nan"))
+    with pytest.raises(RuntimeError, match="EMA tensor is non-finite"):
+        _assert_finite_training_state(model, ema, optimizer)
+
+
+def test_cumulative_clamp_five_epoch_comparator_passes_matched_predecessor_gate():
+    control_curve = _curve("control", _rows(1.0, 1.0, epochs=5))
+    candidate_curve = _curve("clamp-ste", _rows(0.9, 1.1, epochs=5))
+    control_curve["rows"][-1]["true_head_ge_5_count"] = 100
+    candidate_curve["rows"][-1]["true_head_ge_5_count"] = 99
+    report = compare_cumulative_candidate_lanes(
+        _manifest("control", control_curve),
+        control_curve,
+        _manifest("clamp-ste", candidate_curve),
+        candidate_curve,
+        candidate_lane="clamp-ste",
+        epochs=5,
+    )
+    assert report["passed"] is True
+    assert report["advance_to_20_epochs"] is True
+    assert report["next_lane"] == "clamp-ste"
+    assert all(report["checks"].values())
+
+
+def test_cumulative_clamp_gate_allows_ineligible_reference_but_requires_candidate():
+    control_curve = _curve("control", _rows(2.0, 2.0, epochs=5))
+    candidate_curve = _curve("clamp-ste", _rows(0.9, 1.0, epochs=5))
+    control_curve["rows"][-1]["true_head_ge_5_count"] = 100
+    candidate_curve["rows"][-1]["true_head_ge_5_count"] = 10
+    report = compare_cumulative_candidate_lanes(
+        _manifest("control", control_curve),
+        control_curve,
+        _manifest("clamp-ste", candidate_curve),
+        candidate_curve,
+        candidate_lane="clamp-ste",
+        epochs=5,
+    )
+    assert report["reference_eligibility"]["predecessor"] is False
+    assert report["checks"]["candidate_eligibility_passed"] is True
+    assert report["passed"] is True
+
+
+@pytest.mark.parametrize("reference_count,candidate_count,expected", [(0, 0, True), (0, 1, False), (100, 100, False)])
+def test_cumulative_clamp_five_epoch_saturation_boundary(
+    reference_count: int, candidate_count: int, expected: bool
+):
+    control_curve = _curve("control", _rows(1.0, 1.0, epochs=5))
+    candidate_curve = _curve("clamp-ste", _rows(0.9, 1.0, epochs=5))
+    control_curve["rows"][-1]["true_head_ge_5_count"] = reference_count
+    candidate_curve["rows"][-1]["true_head_ge_5_count"] = candidate_count
+    report = compare_cumulative_candidate_lanes(
+        _manifest("control", control_curve),
+        control_curve,
+        _manifest("clamp-ste", candidate_curve),
+        candidate_curve,
+        candidate_lane="clamp-ste",
+        epochs=5,
+    )
+    assert report["checks"]["predecessor_saturation_rule_passed"] is expected
+    assert report["passed"] is expected
+
+
+def test_cumulative_metric_five_epoch_comparator_requires_predecessor_improvement(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+):
+    c1 = _build_c1_20_failed_lineage(tmp_path, monkeypatch)
+    predecessor_curve = _curve("clamp-ste", _rows(1.0, 1.0, epochs=5))
+    candidate_curve = _curve("metric-loss", _rows(0.9, 1.0, epochs=5))
+    predecessor_curve["rows"][-1]["true_head_ge_5_count"] = 100
+    candidate_curve["rows"][-1]["true_head_ge_5_count"] = 50
+    candidate_manifest = _manifest("metric-loss", candidate_curve, epochs=5)
+    candidate_manifest["predecessor_decision"] = verify_predecessor_decision(
+        c1["c1_20"],
+        current_lane="metric-loss",
+        current_epochs=5,
+        trusted_source_identity=_trusted_source_identity(),
+    )
+    report = compare_cumulative_candidate_lanes(
+        _manifest("clamp-ste", predecessor_curve, epochs=5),
+        predecessor_curve,
+        candidate_manifest,
+        candidate_curve,
+        candidate_lane="metric-loss",
+        epochs=5,
+    )
+    assert report["passed"] is True
+    assert report["advance_to_20_epochs"] is True
+    assert report["next_lane"] == "metric-loss"
+    assert report["checks"]["scene_epe_incremental_rule_passed"] is True
+
+
+def test_cumulative_metric_absolute_ineligibility_blocks_range_lane(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+):
+    c1 = _build_c1_20_failed_lineage(tmp_path, monkeypatch)
+    predecessor_curve = _curve("clamp-ste", _rows(1.0, 1.0, epochs=5))
+    candidate_curve = _curve("metric-loss", _rows(0.9, 1.0, epochs=5))
+    predecessor_curve["rows"][-1]["true_head_ge_5_count"] = 100
+    candidate_curve["rows"][-1]["true_head_ge_5_count"] = 50
+    candidate_curve["rows"][-1]["coverage"] = 0.99
+    candidate_manifest = _manifest("metric-loss", candidate_curve, epochs=5)
+    candidate_manifest["predecessor_decision"] = verify_predecessor_decision(
+        c1["c1_20"],
+        current_lane="metric-loss",
+        current_epochs=5,
+        trusted_source_identity=_trusted_source_identity(),
+    )
+    report = compare_cumulative_candidate_lanes(
+        _manifest("clamp-ste", predecessor_curve),
+        predecessor_curve,
+        candidate_manifest,
+        candidate_curve,
+        candidate_lane="metric-loss",
+        epochs=5,
+    )
+    assert report["passed"] is False
+    assert report["checks"]["candidate_eligibility_passed"] is False
+    # An absolute C2 eligibility failure still routes to the next diagnostic
+    # lane; it is not a terminal stop.  The predecessor decision binding is
+    # checked separately by the revision-6 lineage tests below.
+    assert report["next_lane"] == "range-penalty"
+    assert report["stop_reason"] is None
+
+
+def test_cumulative_metric_incremental_failure_advances_only_to_range_lane(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+):
+    c1 = _build_c1_20_failed_lineage(tmp_path, monkeypatch)
+    predecessor_curve = _curve("clamp-ste", _rows(0.9, 1.0, epochs=5))
+    candidate_curve = _curve("metric-loss", _rows(0.91, 1.0, epochs=5))
+    predecessor_curve["rows"][-1]["true_head_ge_5_count"] = 100
+    candidate_curve["rows"][-1]["true_head_ge_5_count"] = 50
+    candidate_manifest = _manifest("metric-loss", candidate_curve, epochs=5)
+    candidate_manifest["predecessor_decision"] = verify_predecessor_decision(
+        c1["c1_20"],
+        current_lane="metric-loss",
+        current_epochs=5,
+        trusted_source_identity=_trusted_source_identity(),
+    )
+    report = compare_cumulative_candidate_lanes(
+        _manifest("clamp-ste", predecessor_curve),
+        predecessor_curve,
+        candidate_manifest,
+        candidate_curve,
+        candidate_lane="metric-loss",
+        epochs=5,
+    )
+    assert report["checks"]["candidate_eligibility_passed"] is True
+    assert report["checks"]["aggregate_epe_incremental_rule_passed"] is False
+    assert report["passed"] is False
+    assert report["next_lane"] == "range-penalty"
+
+
+def test_cumulative_comparator_rejects_embedded_gate_and_artifact_tamper(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+):
+    c1 = _build_c1_20_failed_lineage(tmp_path, monkeypatch)
+    predecessor_curve = _curve("clamp-ste", _rows(1.0, 1.0, epochs=5))
+    candidate_curve = _curve("metric-loss", _rows(0.9, 1.0, epochs=5))
+    predecessor_curve["rows"][-1]["true_head_ge_5_count"] = 100
+    candidate_curve["rows"][-1]["true_head_ge_5_count"] = 50
+    predecessor_manifest = _manifest("clamp-ste", predecessor_curve)
+    candidate_manifest = _manifest("metric-loss", candidate_curve, epochs=5)
+    candidate_manifest["predecessor_decision"] = verify_predecessor_decision(
+        c1["c1_20"],
+        current_lane="metric-loss",
+        current_epochs=5,
+        trusted_source_identity=_trusted_source_identity(),
+    )
+    candidate_manifest["gate5"]["passed"] = False
+    with pytest.raises(ValueError, match="embedded gate5 drift"):
+        compare_cumulative_candidate_lanes(
+            predecessor_manifest,
+            predecessor_curve,
+            candidate_manifest,
+            candidate_curve,
+            candidate_lane="metric-loss",
+            epochs=5,
+        )
+
+    candidate_manifest = _manifest("metric-loss", candidate_curve, epochs=5)
+    candidate_manifest["predecessor_decision"] = verify_predecessor_decision(
+        c1["c1_20"],
+        current_lane="metric-loss",
+        current_epochs=5,
+        trusted_source_identity=_trusted_source_identity(),
+    )
+    candidate_manifest["artifacts"]["gate5_json_sha256"] = "0" * 64
+    with pytest.raises(ValueError, match="gate5 artifact binding drift"):
+        compare_cumulative_candidate_lanes(
+            predecessor_manifest,
+            predecessor_curve,
+            candidate_manifest,
+            candidate_curve,
+            candidate_lane="metric-loss",
+            epochs=5,
+        )
+
+
+def test_cumulative_range_five_epoch_comparator_allows_nonworse_epe_but_requires_saturation(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+):
+    c1 = _build_c1_20_failed_lineage(tmp_path, monkeypatch)
+    c2_decision, _, c2_metric5 = _build_c2_5_decision(tmp_path, monkeypatch, c1, passing=False)
+    predecessor_curve = _curve("metric-loss", _rows(1.0, 1.0, epochs=5))
+    candidate_curve = _curve("range-penalty", _rows(1.0, 1.05, epochs=5))
+    predecessor_curve["rows"][-1]["true_head_ge_5_count"] = 100
+    candidate_curve["rows"][-1]["true_head_ge_5_count"] = 99
+    candidate_manifest = _manifest("range-penalty", candidate_curve, epochs=5)
+    candidate_manifest["predecessor_decision"] = verify_predecessor_decision(
+        c2_decision,
+        current_lane="range-penalty",
+        current_epochs=5,
+        trusted_source_identity=_trusted_source_identity(),
+    )
+    candidate_manifest["diagnostic_only"] = True
+    predecessor_manifest = _manifest("metric-loss", predecessor_curve, epochs=5)
+    predecessor_manifest["predecessor_decision"] = c2_metric5[2]["predecessor_decision"]
+    report = compare_cumulative_candidate_lanes(
+        # Keep this test's numerical predecessor independent of the C2 fixture;
+        # only the authorization decision is carried from the real failed C2-5.
+        predecessor_manifest,
+        predecessor_curve,
+        candidate_manifest,
+        candidate_curve,
+        candidate_lane="range-penalty",
+        epochs=5,
+    )
+    assert report["passed"] is True
+    assert report["diagnostic_only"] is True
+    assert report["next_lane"] is None
+
+
+def test_cumulative_twenty_epoch_comparator_applies_original_control_promotion_gate(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+):
+    c1 = _build_c1_20_failed_lineage(tmp_path, monkeypatch)
+    c2_5_decision, _, _ = _build_c2_5_decision(tmp_path, monkeypatch, c1, passing=True)
+    c1_summary = verify_predecessor_decision(
+        c1["c1_20"],
+        current_lane="metric-loss",
+        current_epochs=20,
+        trusted_source_identity=_trusted_source_identity(),
+    )
+    c2_5_summary = verify_five_epoch_prerequisite(
+        c2_5_decision,
+        candidate_lane="metric-loss",
+        trusted_source_identity=_trusted_source_identity(),
+    )
+    control_curve = _curve("control", _rows(1.0, 1.0, epochs=20))
+    predecessor_curve = _curve("clamp-ste", _rows(0.95, 1.0, epochs=20))
+    candidate_curve = _curve("metric-loss", _rows(0.9, 1.0, epochs=20))
+    control_curve["rows"][-1]["true_head_ge_5_count"] = 100
+    predecessor_curve["rows"][-1]["true_head_ge_5_count"] = 80
+    candidate_curve["rows"][-1]["true_head_ge_5_count"] = 5
+    control_manifest = _manifest("control", control_curve)
+    predecessor_manifest = _manifest("clamp-ste", predecessor_curve, epochs=20)
+    predecessor_manifest["five_epoch_prerequisite"] = c1["c1_5_summary"]
+    candidate_manifest = _manifest("metric-loss", candidate_curve, epochs=20)
+    candidate_manifest["predecessor_decision"] = c1_summary
+    candidate_manifest["five_epoch_prerequisite"] = c2_5_summary
+    report = compare_cumulative_candidate_lanes(
+        predecessor_manifest,
+        predecessor_curve,
+        candidate_manifest,
+        candidate_curve,
+        candidate_lane="metric-loss",
+        epochs=20,
+        control_manifest=control_manifest,
+        control_curve=control_curve,
+    )
+    assert report["passed"] is True
+    assert report["selected_candidate"] == "metric-loss"
+    assert report["control_promotion"]["saturation"]["passed"] is True
+
+
+def test_cumulative_metric_twenty_epoch_requires_saturation_improvement_over_clamp(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+):
+    c1 = _build_c1_20_failed_lineage(tmp_path, monkeypatch)
+    c2_5_decision, _, _ = _build_c2_5_decision(tmp_path, monkeypatch, c1, passing=True)
+    c1_summary = verify_predecessor_decision(
+        c1["c1_20"],
+        current_lane="metric-loss",
+        current_epochs=20,
+        trusted_source_identity=_trusted_source_identity(),
+    )
+    c2_5_summary = verify_five_epoch_prerequisite(
+        c2_5_decision,
+        candidate_lane="metric-loss",
+        trusted_source_identity=_trusted_source_identity(),
+    )
+    control_curve = _curve("control", _rows(1.0, 1.0, epochs=20))
+    predecessor_curve = _curve("clamp-ste", _rows(0.95, 1.0, epochs=20))
+    candidate_curve = _curve("metric-loss", _rows(0.9, 1.0, epochs=20))
+    control_curve["rows"][-1]["true_head_ge_5_count"] = 100
+    predecessor_curve["rows"][-1]["true_head_ge_5_count"] = 4
+    candidate_curve["rows"][-1]["true_head_ge_5_count"] = 5
+    predecessor_manifest = _manifest("clamp-ste", predecessor_curve, epochs=20)
+    predecessor_manifest["five_epoch_prerequisite"] = c1["c1_5_summary"]
+    candidate_manifest = _manifest("metric-loss", candidate_curve, epochs=20)
+    candidate_manifest["predecessor_decision"] = c1_summary
+    candidate_manifest["five_epoch_prerequisite"] = c2_5_summary
+    report = compare_cumulative_candidate_lanes(
+        predecessor_manifest,
+        predecessor_curve,
+        candidate_manifest,
+        candidate_curve,
+        candidate_lane="metric-loss",
+        epochs=20,
+        control_manifest=_manifest("control", control_curve),
+        control_curve=control_curve,
+    )
+    assert report["checks"]["control_saturation_reduction_ge_90pct"] is True
+    assert report["checks"]["predecessor_saturation_rule_passed"] is False
+    assert report["passed"] is False
+    assert report["selected_candidate"] is None
+    assert report["next_lane"] == "range-penalty"
 
 
 def test_depth_forward_lane_is_bitwise_equal_and_restores_vendor_method():
@@ -350,6 +1231,31 @@ def test_loaded_head_forward_and_gradient_contract():
     assert report["comparisons"]["train"]["torch_equal"] is True
     assert report["comparisons"]["eval"]["torch_equal"] is True
     assert report["straight_through_gradient"] == [1.0, 1.0, 1.0]
+
+
+def test_official_checkpoint_uses_the_same_verified_load_and_head_path():
+    candidates = []
+    if os.environ.get("TINYMONODEPTH_OFFICIAL_PT"):
+        candidates.append(Path(os.environ["TINYMONODEPTH_OFFICIAL_PT"]))
+    candidates.extend(
+        [
+            Path(__file__).resolve().parents[1] / "artifacts/weights/yolo26n-depth.pt",
+            Path(__file__).resolve().parents[2] / "tinymonodepth/artifacts/weights/yolo26n-depth.pt",
+        ]
+    )
+    checkpoint = next((path for path in candidates if path.is_file()), None)
+    if checkpoint is None:
+        pytest.skip("official yolo26n-depth.pt is not available for the integration check")
+
+    model, calibration_reset, report = _load_verified_official_depth_model(checkpoint)
+    assert model.task == "depth"
+    assert calibration_reset["source"] == {"cal_a": 1.0, "cal_b": -0.19384765625}
+    assert calibration_reset["training"] == {"cal_a": 1.0, "cal_b": 0.0}
+    heads = [module for module in model.model.modules() if isinstance(module, Depth)]
+    assert len(heads) == 1
+    assert report["comparisons"]["train"]["shape"] == [1, 1, 88, 160]
+    assert report["comparisons"]["train"]["torch_equal"] is True
+    assert report["comparisons"]["eval"]["torch_equal"] is True
 
 
 def test_depth_forward_lane_restores_after_exception():
@@ -396,6 +1302,19 @@ def test_training_overrides_reject_multi_device(tmp_path: Path):
         source_commit="a" * 40,
     )
     with pytest.raises(ValueError, match="forbids DDP"):
+        training_overrides(config, _source_audit())
+
+
+def test_training_overrides_reject_wrong_single_device(tmp_path: Path):
+    config = RunConfig(
+        model=tmp_path / "model.pt",
+        data=tmp_path / "data.yaml",
+        output_dir=tmp_path / "run",
+        device="1",
+        lane="control",
+        source_commit="a" * 40,
+    )
+    with pytest.raises(ValueError, match="frozen CUDA device 0"):
         training_overrides(config, _source_audit())
 
 
@@ -449,6 +1368,21 @@ def test_five_epoch_gate_rejects_missing_epoch():
         evaluate_five_epoch_gate(_rows(1.0, 1.0)[:-1])
 
 
+def test_stage_c_gate_rejects_nonfinite_true_head_logits_hidden_from_saturation_count():
+    rows = _rows(1.0, 1.0)
+    rows[-1]["true_head_finite_count"] -= 1
+    with pytest.raises(ValueError, match="true-head non-finite logits"):
+        evaluate_five_epoch_gate(rows)
+
+
+def test_stage_c_gate_rejects_per_scene_true_head_finite_count_drift():
+    rows = _rows(1.0, 1.0)
+    scene = next(iter(SOURCE_SCENE_COUNTS["val"]))
+    rows[-1]["per_scene"][scene]["true_head_finite_count"] -= 1
+    with pytest.raises(ValueError, match="scene finite/count drift"):
+        evaluate_five_epoch_gate(rows)
+
+
 def test_twenty_epoch_gate_passes_single_lane_eligibility():
     rows = _rows(
         TWENTY_EPOCH_EPE_MAX_M,
@@ -466,11 +1400,8 @@ def test_twenty_epoch_gate_passes_single_lane_eligibility():
 def test_twenty_epoch_gate_requires_complete_scenes():
     rows = _rows(1.0, 2.0, epochs=20)
     rows[-1]["per_scene"].pop("floor19_2_front_val")
-    gate = evaluate_twenty_epoch_gate(rows)
-    assert gate["passed"] is False
-    assert gate["status"] == "ineligible"
-    assert gate["eligibility_passed"] is False
-    assert gate["checks"]["validation_scenes_complete"] is False
+    with pytest.raises(ValueError, match="true-head scene set drift"):
+        evaluate_twenty_epoch_gate(rows)
 
 
 def test_parser_defaults_to_five_and_accepts_twenty_epochs():
@@ -490,11 +1421,63 @@ def test_parser_defaults_to_five_and_accepts_twenty_epochs():
     ]
     assert build_parser().parse_args(common).epochs == 5
     assert build_parser().parse_args([*common, "--epochs", "20"]).epochs == 20
+    parsed = build_parser().parse_args(
+        [*common, "--lane", "metric-loss", "--epochs", "20", "--five-epoch-decision", "matched5.json"]
+    )
+    assert parsed.five_epoch_decision == Path("matched5.json")
     with pytest.raises(SystemExit):
         build_parser().parse_args([*common, "--epochs", "10"])
 
 
-def test_twenty_epoch_comparator_passes_exact_saturation_boundary():
+def test_run_stage_c_rejects_candidate_twenty_epochs_without_matched_five_decision(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+):
+    monkeypatch.setattr("tinymonodepth.stage_c.source_code_identity", lambda _commit: _trusted_source_identity())
+    with pytest.raises(ValueError, match="requires --five-epoch-decision"):
+        run_stage_c(
+            RunConfig(
+                model=tmp_path / "model.pt",
+                data=tmp_path / "data.yaml",
+                output_dir=tmp_path / "run",
+                device="0",
+                lane="metric-loss",
+                source_commit="a" * 40,
+                epochs=20,
+            )
+        )
+    assert not (tmp_path / "run").exists()
+
+
+def test_run_stage_c_rejects_wrong_runtime_before_creating_output(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
+    monkeypatch.setattr("tinymonodepth.stage_c.source_code_identity", lambda _commit: _trusted_source_identity())
+    wrong_environment = {
+        "python": "3.12.3 (test build)",
+        "executable": "/tmp/.venv/bin/python",
+        "platform": "Linux-test",
+        "torch": "2.13.0+cu130",
+        "torch_cuda": "13.0",
+        "cuda_available": True,
+        "cuda_devices": ["wrong GPU"],
+        "ultralytics": "8.4.130",
+    }
+    with pytest.raises(ValueError, match="frozen environment drift"):
+        run_stage_c(
+            RunConfig(
+                model=tmp_path / "model.pt",
+                data=tmp_path / "data.yaml",
+                output_dir=tmp_path / "run",
+                device="0",
+                lane="control",
+                source_commit="a" * 40,
+            ),
+            environment_reader=lambda: wrong_environment,
+        )
+    assert not (tmp_path / "run").exists()
+
+
+def test_twenty_epoch_comparator_passes_exact_saturation_boundary(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+):
     control_rows = _rows(1.0, 2.0, epochs=20)
     candidate_rows = _rows(0.9, 2.1, epochs=20)
     candidate_rows[-1]["true_head_ge_5_count"] = 10
@@ -503,7 +1486,7 @@ def test_twenty_epoch_comparator_passes_exact_saturation_boundary():
     report = compare_twenty_epoch_lanes(
         _manifest("control", control_curve),
         control_curve,
-        _manifest("clamp-ste", candidate_curve),
+        _valid_clamp20_manifest(tmp_path, monkeypatch, candidate_curve),
         candidate_curve,
     )
     assert report["passed"] is True
@@ -512,7 +1495,9 @@ def test_twenty_epoch_comparator_passes_exact_saturation_boundary():
     assert report["next_lane"] is None
 
 
-def test_twenty_epoch_comparator_handles_zero_control_saturation():
+def test_twenty_epoch_comparator_handles_zero_control_saturation(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+):
     control_rows = _rows(1.0, 2.0, epochs=20)
     candidate_rows = _rows(0.9, 2.0, epochs=20)
     control_rows[-1]["true_head_ge_5_count"] = 0
@@ -522,7 +1507,7 @@ def test_twenty_epoch_comparator_handles_zero_control_saturation():
     report = compare_twenty_epoch_lanes(
         _manifest("control", control_curve),
         control_curve,
-        _manifest("clamp-ste", candidate_curve),
+        _valid_clamp20_manifest(tmp_path, monkeypatch, candidate_curve),
         candidate_curve,
     )
     assert report["passed"] is True
@@ -530,7 +1515,9 @@ def test_twenty_epoch_comparator_handles_zero_control_saturation():
     assert report["saturation"]["comparison_mode"] == "both_zero"
 
 
-def test_twenty_epoch_comparator_fails_nonzero_candidate_when_control_is_zero():
+def test_twenty_epoch_comparator_fails_nonzero_candidate_when_control_is_zero(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+):
     control_rows = _rows(1.0, 2.0, epochs=20)
     candidate_rows = _rows(0.9, 2.0, epochs=20)
     control_rows[-1]["true_head_ge_5_count"] = 0
@@ -540,7 +1527,7 @@ def test_twenty_epoch_comparator_fails_nonzero_candidate_when_control_is_zero():
     report = compare_twenty_epoch_lanes(
         _manifest("control", control_curve),
         control_curve,
-        _manifest("clamp-ste", candidate_curve),
+        _valid_clamp20_manifest(tmp_path, monkeypatch, candidate_curve),
         candidate_curve,
     )
     assert report["passed"] is False
@@ -549,11 +1536,13 @@ def test_twenty_epoch_comparator_fails_nonzero_candidate_when_control_is_zero():
     assert report["saturation"]["comparison_mode"] == "control_zero_candidate_nonzero"
 
 
-def test_twenty_epoch_comparator_rejects_unmatched_metadata():
+def test_twenty_epoch_comparator_rejects_unmatched_metadata(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+):
     control_curve = _curve("control", _rows(1.0, 2.0, epochs=20))
     candidate_curve = _curve("clamp-ste", _rows(0.9, 2.0, epochs=20))
     control_manifest = _manifest("control", control_curve)
-    candidate_manifest = _manifest("clamp-ste", candidate_curve)
+    candidate_manifest = _valid_clamp20_manifest(tmp_path, monkeypatch, candidate_curve)
     candidate_manifest["effective_overrides"]["seed"] = 43
     with pytest.raises(ValueError, match="override drift"):
         compare_twenty_epoch_lanes(
@@ -565,11 +1554,13 @@ def test_twenty_epoch_comparator_rejects_unmatched_metadata():
 
 
 @pytest.mark.parametrize("missing_surface", ["source_code", "environment", "splits"])
-def test_twenty_epoch_comparator_rejects_two_sided_missing_identity(missing_surface: str):
+def test_twenty_epoch_comparator_rejects_two_sided_missing_identity(
+    missing_surface: str, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+):
     control_curve = _curve("control", _rows(1.0, 2.0, epochs=20))
     candidate_curve = _curve("clamp-ste", _rows(0.9, 2.0, epochs=20))
     control_manifest = _manifest("control", control_curve)
-    candidate_manifest = _manifest("clamp-ste", candidate_curve)
+    candidate_manifest = _valid_clamp20_manifest(tmp_path, monkeypatch, candidate_curve)
     for manifest in (control_manifest, candidate_manifest):
         if missing_surface == "splits":
             manifest["source_audit"]["splits"] = {}
@@ -584,11 +1575,13 @@ def test_twenty_epoch_comparator_rejects_two_sided_missing_identity(missing_surf
         )
 
 
-def test_twenty_epoch_comparator_rejects_two_sided_seed_drift():
+def test_twenty_epoch_comparator_rejects_two_sided_seed_drift(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+):
     control_curve = _curve("control", _rows(1.0, 2.0, epochs=20))
     candidate_curve = _curve("clamp-ste", _rows(0.9, 2.0, epochs=20))
     control_manifest = _manifest("control", control_curve)
-    candidate_manifest = _manifest("clamp-ste", candidate_curve)
+    candidate_manifest = _valid_clamp20_manifest(tmp_path, monkeypatch, candidate_curve)
     control_manifest["effective_overrides"]["seed"] = 43
     candidate_manifest["effective_overrides"]["seed"] = 43
     with pytest.raises(ValueError, match="optimization override drift"):
@@ -600,11 +1593,13 @@ def test_twenty_epoch_comparator_rejects_two_sided_seed_drift():
         )
 
 
-def test_twenty_epoch_comparator_rejects_two_sided_forged_source_identity():
+def test_twenty_epoch_comparator_rejects_two_sided_forged_source_identity(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+):
     control_curve = _curve("control", _rows(1.0, 2.0, epochs=20))
     candidate_curve = _curve("clamp-ste", _rows(0.9, 2.0, epochs=20))
     control_manifest = _manifest("control", control_curve)
-    candidate_manifest = _manifest("clamp-ste", candidate_curve)
+    candidate_manifest = _valid_clamp20_manifest(tmp_path, monkeypatch, candidate_curve)
     forged = {
         "commit": "b" * 40,
         "git_head": "b" * 40,
@@ -623,7 +1618,9 @@ def test_twenty_epoch_comparator_rejects_two_sided_forged_source_identity():
         )
 
 
-def test_twenty_epoch_comparator_rejects_curve_checkpoint_sha_swap():
+def test_twenty_epoch_comparator_rejects_curve_checkpoint_sha_swap(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+):
     control_curve = _curve("control", _rows(1.0, 2.0, epochs=20))
     candidate_curve = _curve("clamp-ste", _rows(0.9, 2.0, epochs=20))
     candidate_curve["rows"][4]["checkpoint_sha256"] = candidate_curve["rows"][3]["checkpoint_sha256"]
@@ -631,12 +1628,14 @@ def test_twenty_epoch_comparator_rejects_curve_checkpoint_sha_swap():
         compare_twenty_epoch_lanes(
             _manifest("control", control_curve),
             control_curve,
-            _manifest("clamp-ste", candidate_curve),
+            _valid_clamp20_manifest(tmp_path, monkeypatch, candidate_curve),
             candidate_curve,
         )
 
 
-def test_twenty_epoch_comparator_rejects_trainer_epoch_record_drift():
+def test_twenty_epoch_comparator_rejects_trainer_epoch_record_drift(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+):
     control_curve = _curve("control", _rows(1.0, 2.0, epochs=20))
     candidate_curve = _curve("clamp-ste", _rows(0.9, 2.0, epochs=20))
     control_manifest = _manifest("control", control_curve)
@@ -645,12 +1644,14 @@ def test_twenty_epoch_comparator_rejects_trainer_epoch_record_drift():
         compare_twenty_epoch_lanes(
             control_manifest,
             control_curve,
-            _manifest("clamp-ste", candidate_curve),
+            _valid_clamp20_manifest(tmp_path, monkeypatch, candidate_curve),
             candidate_curve,
         )
 
 
-def test_twenty_epoch_comparator_rejects_extra_checkpoint():
+def test_twenty_epoch_comparator_rejects_extra_checkpoint(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+):
     control_curve = _curve("control", _rows(1.0, 2.0, epochs=20))
     candidate_curve = _curve("clamp-ste", _rows(0.9, 2.0, epochs=20))
     control_manifest = _manifest("control", control_curve)
@@ -659,15 +1660,17 @@ def test_twenty_epoch_comparator_rejects_extra_checkpoint():
         compare_twenty_epoch_lanes(
             control_manifest,
             control_curve,
-            _manifest("clamp-ste", candidate_curve),
+            _valid_clamp20_manifest(tmp_path, monkeypatch, candidate_curve),
             candidate_curve,
         )
 
 
-def test_twenty_epoch_comparator_rejects_lane_execution_drift():
+def test_twenty_epoch_comparator_rejects_lane_execution_drift(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+):
     control_curve = _curve("control", _rows(1.0, 2.0, epochs=20))
     candidate_curve = _curve("clamp-ste", _rows(0.9, 2.0, epochs=20))
-    candidate_manifest = _manifest("clamp-ste", candidate_curve)
+    candidate_manifest = _valid_clamp20_manifest(tmp_path, monkeypatch, candidate_curve)
     candidate_manifest["lane_contract"]["patched"] = False
     with pytest.raises(ValueError, match="lane execution contract drift"):
         compare_twenty_epoch_lanes(
@@ -678,7 +1681,9 @@ def test_twenty_epoch_comparator_rejects_lane_execution_drift():
         )
 
 
-def test_twenty_epoch_comparator_rejects_saturation_denominator_drift():
+def test_twenty_epoch_comparator_rejects_saturation_denominator_drift(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+):
     control_rows = _rows(1.0, 2.0, epochs=20)
     candidate_rows = _rows(0.9, 2.0, epochs=20)
     candidate_rows[-1]["true_head_total_count"] = 999
@@ -688,12 +1693,14 @@ def test_twenty_epoch_comparator_rejects_saturation_denominator_drift():
         compare_twenty_epoch_lanes(
             _manifest("control", control_curve),
             control_curve,
-            _manifest("clamp-ste", candidate_curve),
+            _valid_clamp20_manifest(tmp_path, monkeypatch, candidate_curve),
             candidate_curve,
         )
 
 
-def test_twenty_epoch_comparator_fails_scene_and_saturation_rules():
+def test_twenty_epoch_comparator_fails_scene_and_saturation_rules(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+):
     control_rows = _rows(1.0, 2.0, epochs=20)
     candidate_rows = _rows(0.9, 2.0, epochs=20)
     candidate_rows[-1]["true_head_ge_5_count"] = 11
@@ -705,7 +1712,7 @@ def test_twenty_epoch_comparator_fails_scene_and_saturation_rules():
     report = compare_twenty_epoch_lanes(
         _manifest("control", control_curve),
         control_curve,
-        _manifest("clamp-ste", candidate_curve),
+        _valid_clamp20_manifest(tmp_path, monkeypatch, candidate_curve),
         candidate_curve,
     )
     assert report["passed"] is False
@@ -716,7 +1723,9 @@ def test_twenty_epoch_comparator_fails_scene_and_saturation_rules():
     assert report["next_lane"] == "metric-loss"
 
 
-def test_twenty_epoch_comparator_stops_when_control_is_ineligible():
+def test_twenty_epoch_comparator_uses_ineligible_control_only_as_reference(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+):
     control_rows = _rows(TWENTY_EPOCH_EPE_MAX_M + 0.01, 2.0, epochs=20)
     candidate_rows = _rows(0.9, 2.0, epochs=20)
     candidate_rows[-1]["true_head_ge_5_count"] = 10
@@ -725,14 +1734,15 @@ def test_twenty_epoch_comparator_stops_when_control_is_ineligible():
     report = compare_twenty_epoch_lanes(
         _manifest("control", control_curve),
         control_curve,
-        _manifest("clamp-ste", candidate_curve),
+        _valid_clamp20_manifest(tmp_path, monkeypatch, candidate_curve),
         candidate_curve,
     )
-    assert report["passed"] is False
-    assert report["checks"]["control_eligibility_passed"] is False
-    assert report["selected_candidate"] is None
+    assert report["reference_eligibility"]["control"] is False
+    assert report["checks"]["candidate_eligibility_passed"] is True
+    assert report["passed"] is True
+    assert report["selected_candidate"] == "clamp-ste"
     assert report["next_lane"] is None
-    assert report["stop_reason"]
+    assert report["stop_reason"] is None
 
 
 def test_twenty_epoch_comparison_writer_hashes_inputs_and_refuses_overwrite(
@@ -746,7 +1756,7 @@ def test_twenty_epoch_comparison_writer_hashes_inputs_and_refuses_overwrite(
     payloads = {
         "control_manifest": _manifest("control", control_curve),
         "control_curve": control_curve,
-        "candidate_manifest": _manifest("clamp-ste", candidate_curve),
+        "candidate_manifest": _valid_clamp20_manifest(tmp_path / "auth", monkeypatch, candidate_curve),
         "candidate_curve": candidate_curve,
     }
     paths = {}
@@ -778,6 +1788,115 @@ def test_twenty_epoch_comparison_writer_hashes_inputs_and_refuses_overwrite(
         )
 
 
+def test_cumulative_five_epoch_writer_and_twenty_epoch_prerequisite_are_recomputed(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+):
+    predecessor_curve = _curve("control", _rows(1.0, 1.0, epochs=5))
+    candidate_curve = _curve("clamp-ste", _rows(0.9, 1.0, epochs=5))
+    predecessor_curve["rows"][-1]["true_head_ge_5_count"] = 100
+    candidate_curve["rows"][-1]["true_head_ge_5_count"] = 50
+    payloads = {
+        "predecessor_manifest": _manifest("control", predecessor_curve),
+        "predecessor_curve": predecessor_curve,
+        "candidate_manifest": _manifest("clamp-ste", candidate_curve),
+        "candidate_curve": candidate_curve,
+    }
+    paths = {}
+    for name, payload in payloads.items():
+        path = tmp_path / f"{name}.json"
+        path.write_text(json.dumps(payload, indent=2, sort_keys=True) + "\n", encoding="utf-8")
+        paths[name] = path
+    monkeypatch.setattr(
+        "tinymonodepth.stage_c.source_code_identity", lambda _commit: _trusted_source_identity()
+    )
+    output = tmp_path / "decision" / "matched-clamp5.json"
+    report = write_cumulative_candidate_comparison(
+        paths["predecessor_manifest"],
+        paths["predecessor_curve"],
+        paths["candidate_manifest"],
+        paths["candidate_curve"],
+        output,
+        candidate_lane="clamp-ste",
+        epochs=5,
+    )
+    assert report["passed"] is True
+    prerequisite = verify_five_epoch_prerequisite(
+        output,
+        candidate_lane="clamp-ste",
+        trusted_source_identity=_trusted_source_identity(),
+    )
+    assert prerequisite["passed"] is True
+    assert prerequisite["candidate_lane"] == "clamp-ste"
+    with pytest.raises(FileExistsError, match="already exists"):
+        write_cumulative_candidate_comparison(
+            paths["predecessor_manifest"],
+            paths["predecessor_curve"],
+            paths["candidate_manifest"],
+            paths["candidate_curve"],
+            output,
+            candidate_lane="clamp-ste",
+            epochs=5,
+        )
+
+    tampered = json.loads(output.read_text(encoding="utf-8"))
+    tampered["passed"] = False
+    tampered_path = tmp_path / "tampered-decision.json"
+    tampered_path.write_text(json.dumps(tampered, indent=2, sort_keys=True) + "\n", encoding="utf-8")
+    with pytest.raises(ValueError, match="does not match recomputed inputs"):
+        verify_five_epoch_prerequisite(
+            tampered_path,
+            candidate_lane="clamp-ste",
+            trusted_source_identity=_trusted_source_identity(),
+        )
+
+
+def test_clean_process_checkpoint_portability_requires_training_only_state_to_be_stripped(tmp_path: Path):
+    head = Depth(c_mid=16, ch=(4, 8, 16))
+    head.criterion = None
+    clean_path = tmp_path / "clean.pt"
+    torch.save({"ema": head}, clean_path)
+    report = _verify_clean_checkpoint_load(clean_path)
+    assert report["loaded"] is True
+    assert report["criterion_none"] is True
+    assert report["repository_importable"] is False
+    assert report["site_pth_processed"] is False
+
+    head.repo_owned_state = RunConfig(
+        model=Path("model.pt"),
+        data=Path("data.yaml"),
+        output_dir=Path("run"),
+        device="0",
+        lane="metric-loss",
+        source_commit="a" * 40,
+    )
+    repo_owned_path = tmp_path / "repo-owned.pt"
+    torch.save({"ema": head}, repo_owned_path)
+    with pytest.raises(subprocess.CalledProcessError):
+        _verify_clean_checkpoint_load(repo_owned_path)
+    del head.repo_owned_state
+
+    head.criterion = StageCCumulativeDepthLoss(_LossModel(), "metric-loss")
+    dirty_path = tmp_path / "dirty.pt"
+    torch.save({"ema": head}, dirty_path)
+    with pytest.raises(subprocess.CalledProcessError):
+        _verify_clean_checkpoint_load(dirty_path)
+
+
+def test_results_csv_requires_exact_lane_specific_custom_columns(tmp_path: Path):
+    path = tmp_path / "results.csv"
+    path.write_text(
+        "epoch,time,train/dlog_loss,train/dgrad_loss,train/dmetric_loss,lr/pg0\n"
+        + "".join(f"{epoch + 1},1.0,0.5,0.25,0.125,0.0001\n" for epoch in range(5)),
+        encoding="utf-8",
+    )
+    report = _audit_results_csv(path, "metric-loss", 5)
+    assert report["row_count"] == 5
+    assert report["required_loss_columns"][-1] == "train/dmetric_loss"
+    path.write_text(path.read_text(encoding="utf-8").replace("lr/pg0", "train/drange_loss,lr/pg0"), encoding="utf-8")
+    with pytest.raises(ValueError, match="custom loss-column drift"):
+        _audit_results_csv(path, "metric-loss", 5)
+
+
 def test_source_code_identity_requires_full_lowercase_commit():
     with pytest.raises(ValueError, match="40-hex"):
         source_code_identity("7478a06")
@@ -786,3 +1905,280 @@ def test_source_code_identity_requires_full_lowercase_commit():
 def test_source_code_identity_rejects_non_head_commit():
     with pytest.raises(ValueError, match="HEAD mismatch"):
         source_code_identity("a" * 40)
+
+
+def test_r6_c2_authorization_requires_failed_c1_20_and_writer_binds_it(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+):
+    """C2-5 and C2-20 may start only after a recomputed failed C1-20 decision."""
+    c1 = _build_c1_20_failed_lineage(tmp_path, monkeypatch)
+
+    bound5 = verify_predecessor_decision(
+        c1["c1_20"],
+        current_lane="metric-loss",
+        current_epochs=5,
+        trusted_source_identity=_trusted_source_identity(),
+    )
+    bound20 = verify_predecessor_decision(
+        c1["c1_20"],
+        current_lane="metric-loss",
+        current_epochs=20,
+        trusted_source_identity=_trusted_source_identity(),
+    )
+    assert bound5["decision_epochs"] == bound20["decision_epochs"] == 20
+    assert bound5["predecessor_lane"] == "clamp-ste"
+    assert bound5["passed"] is False
+
+    # A C1-5 promotion decision is not an authorization for C2.
+    with pytest.raises(ValueError, match="20-epoch|failed direct-predecessor|decision"):
+        verify_predecessor_decision(
+            c1["c1_5"],
+            current_lane="metric-loss",
+            current_epochs=5,
+            trusted_source_identity=_trusted_source_identity(),
+        )
+
+    c2_decision, c2_report, _ = _build_c2_5_decision(tmp_path, monkeypatch, c1, passing=False)
+    assert c2_report["inputs"]["predecessor_decision"]["path"] == str(c1["c1_20"].resolve())
+    assert c2_report["inputs"]["predecessor_decision"]["sha256"] == hashlib.sha256(
+        c1["c1_20"].read_bytes()
+    ).hexdigest()
+    assert c2_report["predecessor_decision"]["decision_epochs"] == 20
+    assert c2_decision.is_file()
+
+
+def test_r6_recursive_decision_and_bound_input_tamper_fail_closed(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+):
+    """Decision bytes, recursively bound inputs, and embedded summaries are all authenticated."""
+    c1 = _build_c1_20_failed_lineage(tmp_path, monkeypatch)
+    c2_decision, _, c2_metric5 = _build_c2_5_decision(tmp_path, monkeypatch, c1, passing=False)
+
+    original_c1 = c1["c1_20"].read_bytes()
+    tampered_c1 = json.loads(original_c1.decode(encoding="utf-8"))
+    tampered_c1["checks"]["true_head_saturation_reduction_ge_90pct"] = True
+    c1["c1_20"].write_text(json.dumps(tampered_c1, indent=2, sort_keys=True) + "\n", encoding="utf-8")
+    with pytest.raises(ValueError, match="does not match recomputed inputs|SHA mismatch"):
+        verify_predecessor_decision(
+            c2_decision,
+            current_lane="range-penalty",
+            current_epochs=5,
+            trusted_source_identity=_trusted_source_identity(),
+        )
+    c1["c1_20"].write_bytes(original_c1)
+
+    # The C1 decision's own curve input is recursively reopened before C2 is trusted.
+    c1_curve = c1["clamp20"][1]
+    original_curve = c1_curve.read_bytes()
+    c1_curve.write_bytes(original_curve + b" ")
+    with pytest.raises(ValueError, match="SHA mismatch"):
+        verify_predecessor_decision(
+            c2_decision,
+            current_lane="range-penalty",
+            current_epochs=5,
+            trusted_source_identity=_trusted_source_identity(),
+        )
+    c1_curve.write_bytes(original_curve)
+
+    # Mutating only the summary copied into the candidate manifest cannot bypass
+    # the decision's candidate-manifest SHA binding.
+    original_manifest = c2_metric5[0].read_bytes()
+    summary_tampered = json.loads(original_manifest.decode(encoding="utf-8"))
+    summary_tampered["predecessor_decision"]["passed"] = True
+    c2_metric5[0].write_text(
+        json.dumps(summary_tampered, indent=2, sort_keys=True) + "\n", encoding="utf-8"
+    )
+    with pytest.raises(ValueError, match="SHA mismatch"):
+        verify_predecessor_decision(
+            c2_decision,
+            current_lane="range-penalty",
+            current_epochs=5,
+            trusted_source_identity=_trusted_source_identity(),
+        )
+
+
+def test_r6_c3_5_from_failed_c2_5_is_diagnostic_only_and_cannot_authorize_c3_20(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+):
+    """A failed C2-5 may be used for a diagnostic C3-5 run only."""
+    c1 = _build_c1_20_failed_lineage(tmp_path, monkeypatch)
+    c2_decision, c2_report, c2_metric5 = _build_c2_5_decision(tmp_path, monkeypatch, c1, passing=False)
+    assert c2_report["passed"] is False
+
+    c2_summary = verify_predecessor_decision(
+        c2_decision,
+        current_lane="range-penalty",
+        current_epochs=5,
+        trusted_source_identity=_trusted_source_identity(),
+    )
+    assert c2_summary["diagnostic_only"] is True
+    range5 = _materialize_lineage_run(
+        tmp_path / "c3-5-diagnostic",
+        "range-penalty",
+        epochs=5,
+        epe=1.1,
+        rmse=1.0,
+        saturation_count=40,
+        predecessor_decision=c2_summary,
+    )
+    c3_5_decision = tmp_path / "c3-5-diagnostic.json"
+    c3_5_report = write_cumulative_candidate_comparison(
+        c2_metric5[0],
+        c2_metric5[1],
+        range5[0],
+        range5[1],
+        c3_5_decision,
+        candidate_lane="range-penalty",
+        epochs=5,
+        predecessor_decision_path=c2_decision,
+    )
+    assert c3_5_report["passed"] is True
+    assert c3_5_report["diagnostic_only"] is True
+    assert c3_5_report["advance_to_20_epochs"] is False
+    assert c3_5_report["next_five_epoch_lane"] is None
+    assert c3_5_report["stop_reason"]
+
+    with pytest.raises(ValueError, match="20-epoch|diagnostic-only|failed direct-predecessor"):
+        verify_predecessor_decision(
+            c2_decision,
+            current_lane="range-penalty",
+            current_epochs=20,
+            trusted_source_identity=_trusted_source_identity(),
+        )
+
+
+def test_r6_c3_20_requires_failed_c2_20_and_own_c3_5_promotion(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+):
+    """The normal C3-20 path binds C2-20 failure plus an independent C3-5 pass."""
+    c1 = _build_c1_20_failed_lineage(tmp_path, monkeypatch)
+    c2_5_decision, c2_5_report, c2_metric5 = _build_c2_5_decision(tmp_path, monkeypatch, c1, passing=True)
+    assert c2_5_report["passed"] is True
+    c2_5_summary = verify_five_epoch_prerequisite(
+        c2_5_decision,
+        candidate_lane="metric-loss",
+        trusted_source_identity=_trusted_source_identity(),
+    )
+
+    c1_summary = verify_predecessor_decision(
+        c1["c1_20"],
+        current_lane="metric-loss",
+        current_epochs=20,
+        trusted_source_identity=_trusted_source_identity(),
+    )
+    metric20 = _materialize_lineage_run(
+        tmp_path / "c2-20",
+        "metric-loss",
+        epochs=20,
+        epe=1.1,
+        rmse=2.0,
+        saturation_count=100,
+        predecessor_decision=c1_summary,
+        five_epoch_prerequisite=c2_5_summary,
+    )
+    c2_20_decision = tmp_path / "c2-20.json"
+    c2_20_report = write_cumulative_candidate_comparison(
+        c1["clamp20"][0],
+        c1["clamp20"][1],
+        metric20[0],
+        metric20[1],
+        c2_20_decision,
+        candidate_lane="metric-loss",
+        epochs=20,
+        predecessor_decision_path=c1["c1_20"],
+        five_epoch_decision_path=c2_5_decision,
+        control_manifest_path=c1["control20"][0],
+        control_curve_path=c1["control20"][1],
+    )
+    assert c2_20_report["passed"] is False
+    assert c2_20_report["next_lane"] == "range-penalty"
+
+    c2_20_summary = verify_predecessor_decision(
+        c2_20_decision,
+        current_lane="range-penalty",
+        current_epochs=20,
+        trusted_source_identity=_trusted_source_identity(),
+    )
+    assert c2_20_summary["decision_epochs"] == 20
+    assert c2_20_summary["diagnostic_only"] is False
+
+    # C2-5 and C1-20 are not valid direct authorizations for C3-20.
+    with pytest.raises(ValueError, match="failed direct-predecessor|20-epoch|lane"):
+        verify_predecessor_decision(
+            c2_5_decision,
+            current_lane="range-penalty",
+            current_epochs=20,
+            trusted_source_identity=_trusted_source_identity(),
+        )
+    with pytest.raises(ValueError, match="failed direct-predecessor|lane"):
+        verify_predecessor_decision(
+            c1["c1_20"],
+            current_lane="range-penalty",
+            current_epochs=20,
+            trusted_source_identity=_trusted_source_identity(),
+        )
+
+    # A genuine C3-5 pass is the only five-epoch promotion proof accepted for C3-20.
+    range5_summary = verify_predecessor_decision(
+        c2_20_decision,
+        current_lane="range-penalty",
+        current_epochs=5,
+        trusted_source_identity=_trusted_source_identity(),
+    )
+    range5 = _materialize_lineage_run(
+        tmp_path / "c3-5-normal",
+        "range-penalty",
+        epochs=5,
+        epe=0.8,
+        rmse=0.8,
+        saturation_count=5,
+        predecessor_decision=range5_summary,
+    )
+    c3_5_decision = tmp_path / "c3-5-normal.json"
+    c3_5_report = write_cumulative_candidate_comparison(
+        c2_metric5[0],
+        c2_metric5[1],
+        range5[0],
+        range5[1],
+        c3_5_decision,
+        candidate_lane="range-penalty",
+        epochs=5,
+        predecessor_decision_path=c2_20_decision,
+    )
+    assert c3_5_report["passed"] is True
+    assert c3_5_report["diagnostic_only"] is False
+    assert c3_5_report["advance_to_20_epochs"] is True
+    c3_5_summary = verify_five_epoch_prerequisite(
+        c3_5_decision,
+        candidate_lane="range-penalty",
+        trusted_source_identity=_trusted_source_identity(),
+    )
+    assert c3_5_summary["passed"] is True
+
+    range20 = _materialize_lineage_run(
+        tmp_path / "c3-20",
+        "range-penalty",
+        epochs=20,
+        epe=1.1,
+        rmse=2.0,
+        saturation_count=100,
+        predecessor_decision=c2_20_summary,
+        five_epoch_prerequisite=c3_5_summary,
+    )
+    c3_20_decision = tmp_path / "c3-20.json"
+    c3_20_report = write_cumulative_candidate_comparison(
+        metric20[0],
+        metric20[1],
+        range20[0],
+        range20[1],
+        c3_20_decision,
+        candidate_lane="range-penalty",
+        epochs=20,
+        predecessor_decision_path=c2_20_decision,
+        five_epoch_decision_path=c3_5_decision,
+        control_manifest_path=c1["control20"][0],
+        control_curve_path=c1["control20"][1],
+    )
+    assert c3_20_report["inputs"]["predecessor_decision"]["sha256"] == hashlib.sha256(
+        c2_20_decision.read_bytes()
+    ).hexdigest()
