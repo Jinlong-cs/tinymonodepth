@@ -357,6 +357,35 @@ def _direct_20_authorization(source_commit: str, predecessor_source_commit: str)
     }
 
 
+def _direct_20_predecessor_source_commit(decision_path: str | Path) -> str:
+    """Extract the C1-20 candidate source pin for direct C2-20 launch checks.
+
+    The dedicated C1-20 decision stores its clamp-STE run under
+    ``candidate_manifest``.  The fallback to ``predecessor_manifest`` keeps
+    compatibility with cumulative decision artifacts while still requiring a
+    concrete, authenticated manifest record and a full commit identity.
+    """
+    payload = json.loads(Path(decision_path).resolve(strict=True).read_text(encoding="utf-8"))
+    inputs = payload.get("inputs")
+    if not isinstance(inputs, Mapping):
+        raise ValueError("--direct-20-authorized predecessor decision inputs are missing")
+    record = inputs.get("candidate_manifest")
+    if record is None:
+        record = inputs.get("predecessor_manifest")
+    manifest_path = record.get("path") if isinstance(record, Mapping) else None
+    manifest_sha = record.get("sha256") if isinstance(record, Mapping) else None
+    if not isinstance(manifest_path, str) or not Path(manifest_path).is_absolute() or not _is_sha256(manifest_sha):
+        raise ValueError("--direct-20-authorized predecessor decision lacks predecessor manifest")
+    manifest_file = Path(manifest_path).resolve(strict=True)
+    if sha256_file(manifest_file) != manifest_sha:
+        raise ValueError("--direct-20-authorized predecessor manifest SHA mismatch")
+    manifest = json.loads(manifest_file.read_text(encoding="utf-8"))
+    source_commit = manifest.get("source_code", {}).get("commit")
+    if not isinstance(source_commit, str) or re.fullmatch(r"[0-9a-f]{40}", source_commit) is None:
+        raise ValueError("--direct-20-authorized predecessor source commit is missing or invalid")
+    return source_commit
+
+
 def _membership_sha256(membership: Sequence[tuple[str, str]]) -> str:
     digest = hashlib.sha256()
     for image, depth in sorted(membership):
@@ -2835,7 +2864,19 @@ def compare_cumulative_candidate_lanes(
         and not passed
         and candidate_eligible
     )
-    if passed and epochs == 20:
+    # Revision 8 Option B deliberately runs C2-20 as the matched comparator
+    # for a fresh C3-20.  Even when C2-20 satisfies its absolute and control
+    # checks, it must not terminate Stage C before C3 has had the same-epoch
+    # comparison opportunity.  Keep ``passed`` as the numeric gate result,
+    # but make the transition explicit and non-selecting.
+    if passed and epochs == 20 and candidate_lane == "metric-loss":
+        selected_candidate = None
+        next_lane = "range-penalty"
+        next_five_epoch_lane = None
+        stop_reason = None
+        next_epochs = 20
+        transition_kind = "matched-comparator"
+    elif passed and epochs == 20:
         selected_candidate = candidate_lane
         next_lane = None
         next_five_epoch_lane = None
@@ -2944,6 +2985,7 @@ def compare_cumulative_candidate_lanes(
         "next_lane": next_lane,
         "next_epochs": next_epochs,
         "transition_kind": transition_kind,
+        "matched_comparator_only": transition_kind == "matched-comparator",
         "stop_reason": stop_reason,
         "reference_only": False,
         "diagnostic_only": diagnostic_only,
@@ -3593,15 +3635,30 @@ def verify_predecessor_decision(
     allowed_epochs = {20}
     if current_lane == "range-penalty" and current_epochs == 5:
         allowed_epochs.add(5)
+    failed_predecessor = (
+        recomputed.get("passed") is False
+        and recomputed.get("selected_candidate") is None
+        and recomputed.get("next_lane") == current_lane
+    )
+    matched_c2_comparator = (
+        current_lane == "range-penalty"
+        and current_epochs == 20
+        and predecessor_lane == "metric-loss"
+        and decision_epochs == 20
+        and recomputed.get("passed") is True
+        and recomputed.get("selected_candidate") is None
+        and recomputed.get("next_lane") == current_lane
+        and recomputed.get("transition_kind") == "matched-comparator"
+        and recomputed.get("matched_comparator_only") is True
+    )
     if (
         recomputed.get("candidate_lane") != predecessor_lane
         or decision_epochs not in allowed_epochs
-        or recomputed.get("passed") is not False
-        or recomputed.get("selected_candidate") is not None
-        or recomputed.get("next_lane") != current_lane
+        or not (failed_predecessor or matched_c2_comparator)
     ):
         raise ValueError(
-            f"Stage C {current_lane} requires a failed direct-predecessor decision; "
+            f"Stage C {current_lane} requires a failed direct-predecessor decision "
+            "or the explicit passed C2-20 matched-comparator transition; "
             f"got lane={recomputed.get('candidate_lane')} epochs={decision_epochs} "
             f"passed={recomputed.get('passed')} selected={recomputed.get('selected_candidate')} "
             f"next={recomputed.get('next_lane')}"
@@ -3678,16 +3735,7 @@ def run_stage_c(
             raise ValueError("--direct-20-authorized cannot be combined with another 20-epoch authority")
         if config.predecessor_decision is None:
             raise ValueError("--direct-20-authorized requires --predecessor-decision")
-        predecessor_payload = json.loads(config.predecessor_decision.resolve(strict=True).read_text(encoding="utf-8"))
-        predecessor_inputs = predecessor_payload.get("inputs", {})
-        predecessor_record = predecessor_inputs.get("predecessor_manifest") if isinstance(predecessor_inputs, Mapping) else None
-        predecessor_manifest_path = predecessor_record.get("path") if isinstance(predecessor_record, Mapping) else None
-        if not isinstance(predecessor_manifest_path, str):
-            raise ValueError("--direct-20-authorized predecessor decision lacks predecessor manifest")
-        predecessor_manifest = json.loads(Path(predecessor_manifest_path).resolve(strict=True).read_text(encoding="utf-8"))
-        direct_predecessor_source_commit = predecessor_manifest.get("source_code", {}).get("commit")
-        if not isinstance(direct_predecessor_source_commit, str):
-            raise ValueError("--direct-20-authorized predecessor source commit is missing")
+        direct_predecessor_source_commit = _direct_20_predecessor_source_commit(config.predecessor_decision)
         direct_20_authorization = _direct_20_authorization(
             source_identity["commit"], direct_predecessor_source_commit
         )

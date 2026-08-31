@@ -51,6 +51,7 @@ from tinymonodepth.stage_c import (
     _bind_stage_c_trainer,
     _environment,
     _direct_20_authorization,
+    _direct_20_predecessor_source_commit,
     _load_verified_official_depth_model,
     _recompute_decision_file,
     _verify_clean_checkpoint_load,
@@ -1222,7 +1223,12 @@ def test_cumulative_twenty_epoch_comparator_applies_original_control_promotion_g
         control_curve=control_curve,
     )
     assert report["passed"] is True
-    assert report["selected_candidate"] == "metric-loss"
+    # Revision-8 Option B keeps a numerically passing C2-20 as the matched
+    # comparator for C3-20; it is intentionally not selected on its own.
+    assert report["selected_candidate"] is None
+    assert report["next_lane"] == "range-penalty"
+    assert report["transition_kind"] == "matched-comparator"
+    assert report["matched_comparator_only"] is True
     assert report["control_promotion"]["saturation"]["passed"] is True
 
 
@@ -2826,6 +2832,63 @@ def test_r8_option_b_direct_c2_20_and_c3_20_candidate_promotion(
     assert c3_20_report["passed"] is True
     assert c3_20_report["selected_candidate"] == "range-penalty"
     assert c3_20_report["transition_kind"] == "select"
+
+
+def test_r8_direct_c2_20_reads_c1_twenty_candidate_manifest_schema(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+):
+    """C1-20's dedicated candidate_manifest edge is the direct C2 predecessor."""
+    c1 = _build_c1_20_failed_lineage(tmp_path, monkeypatch)
+    assert _direct_20_predecessor_source_commit(c1["c1_20"]) == "a" * 40
+
+
+def test_r8_direct_c2_20_rejects_tampered_authorization_marker(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+):
+    c1 = _build_c1_20_failed_lineage(tmp_path, monkeypatch)
+    source = _trusted_source_identity()
+    c1_summary = verify_predecessor_decision(
+        c1["c1_20"], current_lane="metric-loss", current_epochs=20, trusted_source_identity=source
+    )
+    candidate = _materialize_lineage_run(
+        tmp_path / "c2", "metric-loss", epochs=20, epe=1.3, rmse=2.0,
+        saturation_count=100, predecessor_decision=c1_summary
+    )
+    candidate[2]["direct_20_authorization"] = _direct_20_authorization("a" * 40, "b" * 40)
+    candidate[0].write_text(json.dumps(candidate[2], indent=2, sort_keys=True) + "\n", encoding="utf-8")
+    with pytest.raises(ValueError, match="authorization marker|marker drift"):
+        write_cumulative_candidate_comparison(
+            c1["clamp20"][0], c1["clamp20"][1], candidate[0], candidate[1],
+            tmp_path / "c2-decision.json", candidate_lane="metric-loss", epochs=20,
+            predecessor_decision_path=c1["c1_20"], control_manifest_path=c1["control20"][0],
+            control_curve_path=c1["control20"][1],
+        )
+
+
+def test_r8_diagnostic_prerequisite_sha_tamper_is_fail_closed(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+):
+    c1 = _build_c1_20_failed_lineage(tmp_path, monkeypatch)
+    c2_decision, _, c2_metric5 = _build_c2_5_decision(tmp_path / "c2", monkeypatch, c1, passing=False)
+    c2_summary = verify_predecessor_decision(
+        c2_decision, current_lane="range-penalty", current_epochs=5,
+        trusted_source_identity=_trusted_source_identity(),
+    )
+    c3 = _materialize_lineage_run(
+        tmp_path / "c3", "range-penalty", epochs=5, epe=0.8, rmse=0.8,
+        saturation_count=0, predecessor_decision=c2_summary,
+    )
+    diagnostic_decision = tmp_path / "diagnostic.json"
+    write_cumulative_candidate_comparison(
+        c2_metric5[0], c2_metric5[1], c3[0], c3[1], diagnostic_decision,
+        candidate_lane="range-penalty", epochs=5, predecessor_decision_path=c2_decision,
+    )
+    diagnostic_payload = json.loads(diagnostic_decision.read_text(encoding="utf-8"))
+    diagnostic_payload["inputs"]["candidate_manifest"]["sha256"] = "0" * 64
+    tampered = tmp_path / "diagnostic-tampered.json"
+    tampered.write_text(json.dumps(diagnostic_payload, indent=2, sort_keys=True) + "\n", encoding="utf-8")
+    with pytest.raises(ValueError, match="SHA mismatch"):
+        verify_diagnostic_five_epoch_prerequisite(tampered, trusted_source_identity=_trusted_source_identity())
 
 
 def test_r8_diagnostic_c3_5_prerequisite_is_not_a_candidate(
