@@ -49,6 +49,7 @@ from tinymonodepth.stage_c import (
     _audit_checkpoint_serialization_state,
     _audit_results_csv,
     _bind_stage_c_trainer,
+    _environment,
     _load_verified_official_depth_model,
     _recompute_decision_file,
     _verify_clean_checkpoint_load,
@@ -1573,6 +1574,20 @@ def test_run_stage_c_rejects_wrong_runtime_before_creating_output(tmp_path: Path
             environment_reader=lambda: wrong_environment,
         )
     assert not (tmp_path / "run").exists()
+
+
+def test_environment_identity_uses_exact_json_scalar_types():
+    """Runtime library versions must not leak str subclasses into strict manifests."""
+    environment = _environment()
+    assert type(environment["python"]) is str
+    assert type(environment["executable"]) is str
+    assert type(environment["platform"]) is str
+    assert type(environment["torch"]) is str
+    assert environment["torch_cuda"] is None or type(environment["torch_cuda"]) is str
+    assert type(environment["cuda_available"]) is bool
+    assert type(environment["cuda_devices"]) is list
+    assert all(type(device) is str for device in environment["cuda_devices"])
+    assert type(environment["ultralytics"]) is str
 
 
 def test_twenty_epoch_comparator_passes_exact_saturation_boundary(

@@ -1160,11 +1160,14 @@ def _environment() -> dict[str, Any]:
         "python": sys.version,
         "executable": sys.executable,
         "platform": platform.platform(),
-        "torch": torch.__version__,
-        "torch_cuda": torch.version.cuda,
+        # ``torch.__version__`` is a ``TorchVersion`` (a ``str`` subclass) in
+        # current PyTorch releases.  Normalize runtime metadata to exact JSON
+        # scalar types before the type-sensitive manifest validator sees it.
+        "torch": str(torch.__version__),
+        "torch_cuda": None if torch.version.cuda is None else str(torch.version.cuda),
         "cuda_available": bool(torch.cuda.is_available()),
-        "cuda_devices": [torch.cuda.get_device_name(index) for index in range(torch.cuda.device_count())],
-        "ultralytics": ultralytics.__version__,
+        "cuda_devices": [str(torch.cuda.get_device_name(index)) for index in range(torch.cuda.device_count())],
+        "ultralytics": str(ultralytics.__version__),
     }
 
 
