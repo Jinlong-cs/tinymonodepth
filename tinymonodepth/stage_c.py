@@ -2985,7 +2985,11 @@ def compare_cumulative_candidate_lanes(
         "next_lane": next_lane,
         "next_epochs": next_epochs,
         "transition_kind": transition_kind,
-        "matched_comparator_only": transition_kind == "matched-comparator",
+        # Keep historical Revision-7 decision schemas byte-stable: the
+        # marker is emitted only for the new Revision-8 C2-20 comparator
+        # transition, rather than adding a ``false`` field to every older
+        # cumulative decision during recursive recomputation.
+        **({"matched_comparator_only": True} if transition_kind == "matched-comparator" else {}),
         "stop_reason": stop_reason,
         "reference_only": False,
         "diagnostic_only": diagnostic_only,
