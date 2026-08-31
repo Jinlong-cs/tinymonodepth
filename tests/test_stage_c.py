@@ -50,6 +50,7 @@ from tinymonodepth.stage_c import (
     _audit_results_csv,
     _bind_stage_c_trainer,
     _environment,
+    _direct_20_authorization,
     _load_verified_official_depth_model,
     _recompute_decision_file,
     _verify_clean_checkpoint_load,
@@ -65,6 +66,7 @@ from tinymonodepth.stage_c import (
     training_overrides,
     verify_forward_and_gradient_contract,
     verify_five_epoch_prerequisite,
+    verify_diagnostic_five_epoch_prerequisite,
     verify_reference_prerequisite,
     verify_loss_contract,
     verify_predecessor_decision,
@@ -2724,3 +2726,137 @@ def test_r6_c3_20_requires_failed_c2_20_and_own_c3_5_promotion(
     assert c3_20_report["inputs"]["predecessor_decision"]["sha256"] == hashlib.sha256(
         c2_20_decision.read_bytes()
     ).hexdigest()
+
+
+def test_r8_option_b_direct_c2_20_and_c3_20_candidate_promotion(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+):
+    """Revision-8 Option B binds direct C2-20 and promotes a passing C3-20."""
+    c1 = _build_c1_20_failed_lineage(tmp_path, monkeypatch)
+    source = _trusted_source_identity()
+    c1_summary = verify_predecessor_decision(
+        c1["c1_20"],
+        current_lane="metric-loss",
+        current_epochs=20,
+        trusted_source_identity=source,
+    )
+
+    c2_root = tmp_path / "r8-c2"
+    c2_manifest_path, c2_curve_path, c2_manifest, _ = _materialize_lineage_run(
+        c2_root,
+        "metric-loss",
+        epochs=20,
+        epe=1.3,
+        rmse=2.0,
+        saturation_count=150,
+        predecessor_decision=c1_summary,
+    )
+    c2_manifest["direct_20_authorization"] = _direct_20_authorization("a" * 40, "a" * 40)
+    c2_manifest["five_epoch_prerequisite"] = None
+    c2_manifest_path.write_text(json.dumps(c2_manifest, indent=2, sort_keys=True) + "\n", encoding="utf-8")
+    c2_decision = c2_root / "c2-20-direct.json"
+    c2_report = write_cumulative_candidate_comparison(
+        c1["clamp20"][0],
+        c1["clamp20"][1],
+        c2_manifest_path,
+        c2_curve_path,
+        c2_decision,
+        candidate_lane="metric-loss",
+        epochs=20,
+        predecessor_decision_path=c1["c1_20"],
+        control_manifest_path=c1["control20"][0],
+        control_curve_path=c1["control20"][1],
+    )
+    assert c2_report["passed"] is False
+    assert c2_report["next_lane"] == "range-penalty"
+    assert c2_report["transition_kind"] == "next-lane"
+
+    c2_summary = verify_predecessor_decision(
+        c2_decision, current_lane="range-penalty", current_epochs=20, trusted_source_identity=source
+    )
+    # The already completed R7 C3-5 run is diagnostic evidence only.  It is
+    # bound as a launch proof, never used as a candidate or metric comparator.
+    r7_c2_decision, _, r7_c2_metric5 = _build_c2_5_decision(
+        tmp_path / "r7-diagnostic", monkeypatch, c1, passing=False
+    )
+    r7_c2_summary = verify_predecessor_decision(
+        r7_c2_decision, current_lane="range-penalty", current_epochs=5,
+        trusted_source_identity=source,
+    )
+    r7_diag_root = tmp_path / "r7-diagnostic-c3"
+    r7_diag_c3_5 = _materialize_lineage_run(
+        r7_diag_root, "range-penalty", epochs=5, epe=0.8, rmse=0.8,
+        saturation_count=0, predecessor_decision=r7_c2_summary,
+    )
+    r7_diag_decision = r7_diag_root / "r7-c3-5.json"
+    r7_diag_report = write_cumulative_candidate_comparison(
+        r7_c2_metric5[0], r7_c2_metric5[1], r7_diag_c3_5[0], r7_diag_c3_5[1], r7_diag_decision,
+        candidate_lane="range-penalty", epochs=5, predecessor_decision_path=r7_c2_decision,
+    )
+    assert r7_diag_report["passed"] is True and r7_diag_report["diagnostic_only"] is True
+    r7_diag_summary = verify_diagnostic_five_epoch_prerequisite(
+        r7_diag_decision, trusted_source_identity=source
+    )
+    c3_20 = _materialize_lineage_run(
+        tmp_path / "r8-c3-20",
+        "range-penalty",
+        epochs=20,
+        epe=1.1,
+        rmse=2.0,
+        saturation_count=10,
+        predecessor_decision=c2_summary,
+    )
+    c3_20[2]["diagnostic_five_epoch_prerequisite"] = r7_diag_summary
+    c3_20[2]["five_epoch_prerequisite"] = None
+    c3_20[0].write_text(json.dumps(c3_20[2], indent=2, sort_keys=True) + "\n", encoding="utf-8")
+    c3_20_decision = tmp_path / "r8-c3-20.json"
+    c3_20_report = write_cumulative_candidate_comparison(
+        c2_manifest_path,
+        c2_curve_path,
+        c3_20[0],
+        c3_20[1],
+        c3_20_decision,
+        candidate_lane="range-penalty",
+        epochs=20,
+        predecessor_decision_path=c2_decision,
+        diagnostic_five_epoch_decision_path=r7_diag_decision,
+        control_manifest_path=c1["control20"][0],
+        control_curve_path=c1["control20"][1],
+    )
+    assert c3_20_report["passed"] is True
+    assert c3_20_report["selected_candidate"] == "range-penalty"
+    assert c3_20_report["transition_kind"] == "select"
+
+
+def test_r8_diagnostic_c3_5_prerequisite_is_not_a_candidate(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+):
+    """The existing R7 C3-5 result only authorizes a fresh C3-20 launch."""
+    c1 = _build_c1_20_failed_lineage(tmp_path, monkeypatch)
+    c2_decision, _, c2_metric5 = _build_c2_5_decision(tmp_path, monkeypatch, c1, passing=False)
+    c2_summary = verify_predecessor_decision(
+        c2_decision,
+        current_lane="range-penalty",
+        current_epochs=5,
+        trusted_source_identity=_trusted_source_identity(),
+    )
+    c3_5 = _materialize_lineage_run(
+        tmp_path / "diag-c3-5",
+        "range-penalty",
+        epochs=5,
+        epe=0.8,
+        rmse=0.8,
+        saturation_count=0,
+        predecessor_decision=c2_summary,
+    )
+    decision = tmp_path / "diag-c3-5.json"
+    report = write_cumulative_candidate_comparison(
+        c2_metric5[0], c2_metric5[1], c3_5[0], c3_5[1], decision,
+        candidate_lane="range-penalty", epochs=5, predecessor_decision_path=c2_decision,
+    )
+    assert report["passed"] is True and report["diagnostic_only"] is True
+    summary = verify_diagnostic_five_epoch_prerequisite(
+        decision, trusted_source_identity=_trusted_source_identity()
+    )
+    assert summary["revision_8_candidate_extension_authorized"] is True
+    assert summary["selected_candidate"] is None
