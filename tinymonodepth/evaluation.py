@@ -155,8 +155,8 @@ def load_depth_pairs(data_yaml: str | Path, split: str = "test") -> tuple[list[D
     data = yaml.safe_load(yaml_path.read_text(encoding="utf-8"))
     if not isinstance(data, dict):
         raise TypeError(f"dataset YAML root must be a mapping: {yaml_path}")
-    if data.get("camera_scope") != "front-only":
-        raise ValueError("dataset YAML must declare camera_scope: front-only")
+    if data.get("camera_scope") not in {"front-only", "mixed-front-rear"}:
+        raise ValueError("dataset YAML must declare camera_scope: front-only or mixed-front-rear")
     if not data.get(split):
         raise ValueError(f"dataset YAML has no non-empty {split!r} split")
     root = _dataset_root(data, yaml_path)
@@ -181,7 +181,7 @@ def load_depth_pairs(data_yaml: str | Path, split: str = "test") -> tuple[list[D
         "yaml_sha256": sha256_file(yaml_path),
         "root": str(root),
         "split": split,
-        "camera_scope": "front-only",
+        "camera_scope": data.get("camera_scope"),
         "image_count": len(pairs),
     }
     conversion_manifest = yaml_path.parent / "conversion_manifest.json"

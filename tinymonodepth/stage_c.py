@@ -47,7 +47,7 @@ from .micro_overfit import (
 )
 
 STAGE_C_EPOCHS = 5
-STAGE_C_EPOCH_CHOICES = (5, 20)
+STAGE_C_EPOCH_CHOICES = (5, 20, 100)
 STAGE_C_BATCH = 8
 STAGE_C_NBS = 8
 STAGE_C_SEED = 42

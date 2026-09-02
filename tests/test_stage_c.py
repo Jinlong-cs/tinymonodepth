@@ -1496,7 +1496,7 @@ def test_twenty_epoch_gate_passes_single_lane_eligibility():
     rows = _rows(
         TWENTY_EPOCH_EPE_MAX_M,
         TWENTY_EPOCH_RMSE_MAX_M,
-        epochs=max(STAGE_C_EPOCH_CHOICES),
+        epochs=20,
     )
     gate = evaluate_twenty_epoch_gate(rows)
     assert gate["passed"] is None
