@@ -1,0 +1,39 @@
+[build-system]
+requires = ["setuptools>=68", "wheel"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "tinymonodepth"
+version = "0.1.0"
+description = "YOLO26-Depth export, parity, and Horizon RDK X5 compilation workflow."
+readme = "README.md"
+requires-python = ">=3.10"
+dependencies = [
+  "numpy>=1.24",
+  "onnx>=1.16.1,<2.0.0",
+  "onnxruntime>=1.18",
+  "opencv-python-headless>=4.8",
+  "PyYAML>=6.0",
+  "torch>=2.2",
+  "ultralytics==8.4.130",
+]
+
+[project.optional-dependencies]
+dev = ["pytest>=8.0"]
+
+[project.scripts]
+tinymonodepth-download-weights = "tinymonodepth.weights:main"
+tinymonodepth-train-depth = "tinymonodepth.training:main"
+tinymonodepth-evaluate-depth = "tinymonodepth.evaluation:main"
+tinymonodepth-evaluate-diagnostics = "tinymonodepth.diagnostics:main"
+tinymonodepth-run-stage-a = "tinymonodepth.stage_a:main"
+tinymonodepth-inspect-checkpoint = "tinymonodepth.checkpoint:main"
+tinymonodepth-export-onnx = "tinymonodepth.export_onnx:main"
+tinymonodepth-verify-onnx = "tinymonodepth.verify_onnx:main"
+tinymonodepth-compile-x5 = "tinymonodepth.quantization.compile_x5:main"
+
+[tool.setuptools.packages.find]
+include = ["tinymonodepth*"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]

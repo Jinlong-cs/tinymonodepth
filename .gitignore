@@ -203,6 +203,25 @@ cython_debug/
 # Temporary file for partial code execution
 tempCodeRunnerFile.py
 
+# TinyMonoDepth generated artifacts. Keep source checkpoints, exported graphs,
+# Horizon compiler outputs, calibration tensors, and benchmark evidence out of
+# Git; record their immutable hashes in task evidence instead.
+artifacts/
+outputs/
+weights/
+runs/
+wandb/
+*.pt
+*.pth
+*.onnx
+*.bin
+*.hbm
+*.rgbchw
+calibration_sources.txt
+calibration_manifest.json
+compile_manifest.json
+export_manifest.json
+
 # Ruff stuff:
 .ruff_cache/
 
